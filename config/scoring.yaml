@@ -1,0 +1,14 @@
+# Parametros deterministas del ranking. Cambiar un valor => subir scoring_config_version.
+scoring_config_version: "1.0.0"
+
+weights:            # deben sumar 1.0
+  outlier: 0.45
+  velocity: 0.35
+  engagement: 0.20
+
+min_age_hours: 2          # videos mas jovenes que esto se excluyen
+age_buffer_hours: 2       # velocity = views / (age_hours + age_buffer_hours)
+min_views_for_ranking: 1000
+
+llm_budget:
+  max_daily_usd: 1.00     # Confirmado por el operador (provisional). Debe coincidir con MAX_DAILY_USD en .env

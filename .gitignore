@@ -1,0 +1,12 @@
+.venv/
+.env
+data/raw/
+data/db/*.sqlite*
+data/tmp_media/
+runs/
+logs/
+__pycache__/
+.pytest_cache/
+*.mp4
+*.wav
+*.mp3

@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local/schemas/outlier_opportunity.json",
+  "title": "outlier_opportunity",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "captured_at",
+    "source",
+    "video_id",
+    "channel_median_views",
+    "outlier_ratio",
+    "velocity_per_hour",
+    "engagement_rate",
+    "acceleration",
+    "composite_score",
+    "rank",
+    "scoring_config_version",
+    "platform",
+    "url",
+    "channel_sample_size"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "captured_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$"
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1
+    },
+    "video_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "channel_median_views": {
+      "type": "number",
+      "minimum": 0
+    },
+    "outlier_ratio": {
+      "type": "number",
+      "minimum": 0
+    },
+    "velocity_per_hour": {
+      "type": "number",
+      "minimum": 0
+    },
+    "engagement_rate": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "acceleration": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "description": "null si hay un solo snapshot del video"
+    },
+    "composite_score": {
+      "type": "number",
+      "minimum": 0
+    },
+    "rank": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "scoring_config_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "platform": {
+      "enum": [
+        "youtube",
+        "tiktok",
+        "instagram"
+      ]
+    },
+    "url": {
+      "type": "string",
+      "format": "uri"
+    },
+    "channel_sample_size": {
+      "type": "integer",
+      "minimum": 1
+    }
+  }
+}

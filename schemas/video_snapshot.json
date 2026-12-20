@@ -1,0 +1,132 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local/schemas/video_snapshot.json",
+  "title": "video_snapshot",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "captured_at",
+    "source",
+    "video_id",
+    "platform",
+    "channel_id",
+    "channel_handle",
+    "title",
+    "url",
+    "published_at",
+    "duration_sec",
+    "views",
+    "likes",
+    "comments",
+    "published_at_precision"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "captured_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$"
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1
+    },
+    "video_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "platform": {
+      "enum": [
+        "youtube",
+        "tiktok",
+        "instagram"
+      ]
+    },
+    "channel_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "channel_handle": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1
+    },
+    "title": {
+      "type": "string"
+    },
+    "url": {
+      "type": "string",
+      "format": "uri"
+    },
+    "published_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$"
+    },
+    "duration_sec": {
+      "type": "number",
+      "minimum": 0
+    },
+    "views": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "likes": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "null si el canal oculta el dato"
+    },
+    "comments": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "null si los comentarios están desactivados u ocultos"
+    },
+    "published_at_precision": {
+      "enum": [
+        "exact",
+        "date_only",
+        "unknown"
+      ]
+    }
+  },
+  "if": {
+    "properties": {
+      "published_at_precision": {
+        "const": "unknown"
+      }
+    },
+    "required": [
+      "published_at_precision"
+    ]
+  },
+  "then": {
+    "properties": {
+      "published_at": {
+        "type": "null"
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "published_at": {
+        "type": "string",
+        "format": "date-time",
+        "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$"
+      }
+    }
+  }
+}

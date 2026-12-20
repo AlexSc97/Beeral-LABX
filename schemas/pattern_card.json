@@ -1,0 +1,195 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local/schemas/pattern_card.json",
+  "title": "pattern_card",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "captured_at",
+    "source",
+    "video_id",
+    "physical_metrics",
+    "visual_hook_keyframes",
+    "narrative_structure",
+    "platform"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "captured_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$"
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1
+    },
+    "video_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "physical_metrics": {
+      "description": "Calculado por Python/ffmpeg. En v1 puede ser null o llevar campos null.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "cuts_per_10s",
+        "avg_shot_sec",
+        "wpm_first_3s",
+        "silence_ratio"
+      ],
+      "properties": {
+        "cuts_per_10s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "avg_shot_sec": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "wpm_first_3s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "silence_ratio": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "visual_hook_keyframes": {
+      "description": "Descripción objetiva SOLO de los frames a 0.5s, 1.5s y 3.0s. En v1 puede ser null.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "frame_0_5s",
+        "frame_1_5s",
+        "frame_3_0s"
+      ],
+      "properties": {
+        "frame_0_5s": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 400
+        },
+        "frame_1_5s": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 400
+        },
+        "frame_3_0s": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 400
+        }
+      }
+    },
+    "narrative_structure": {
+      "description": "Obligatorio al correr el análisis. Clasificación del LLM.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hook_type",
+        "narrative_arc",
+        "closing_type",
+        "retention_hypothesis",
+        "max_verbatim_words"
+      ],
+      "properties": {
+        "hook_type": {
+          "enum": [
+            "pregunta",
+            "afirmacion_polemica",
+            "promesa_de_resultado",
+            "curiosidad_abierta",
+            "demostracion_visual",
+            "historia_en_media_res",
+            "dato_sorprendente",
+            "otro"
+          ]
+        },
+        "narrative_arc": {
+          "enum": [
+            "problema_solucion",
+            "lista_pasos",
+            "antes_despues",
+            "historia_giro",
+            "mito_realidad",
+            "demostracion_continua",
+            "otro"
+          ]
+        },
+        "closing_type": {
+          "enum": [
+            "cta_explicito",
+            "bucle_al_inicio",
+            "cierre_abierto",
+            "resumen",
+            "giro_final",
+            "sin_cierre_claro",
+            "otro"
+          ]
+        },
+        "retention_hypothesis": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "label",
+            "text"
+          ],
+          "properties": {
+            "label": {
+              "const": "[HIPÓTESIS]"
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 600
+            }
+          }
+        },
+        "max_verbatim_words": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 15,
+          "description": "Mayor número de palabras literales copiadas del guion ajeno"
+        }
+      }
+    },
+    "platform": {
+      "enum": [
+        "youtube",
+        "tiktok",
+        "instagram"
+      ]
+    }
+  }
+}

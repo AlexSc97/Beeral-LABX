@@ -1,0 +1,19 @@
+# Canales semilla para el radar. Una entrada por canal.
+# Campos:
+#   platform:       youtube | tiktok | instagram   (v1: solo youtube probado)
+#   handle_or_url:  @handle o URL completa del canal
+#   niche_tag:      etiqueta de nicho (minusculas, sin espacios; p. ej. finanzas_personales)
+#   active:         true = se ingesta; false = se ignora
+#   notes:          texto libre (por que es semilla, observaciones)
+schema_version: "1.0"
+channels:
+  - platform: youtube
+    handle_or_url: "@ejemplo_canal_uno"   # DUMMY: reemplazar
+    niche_tag: nicho_ejemplo_a
+    active: false
+    notes: "Ejemplo dummy; no es un canal real."
+  - platform: youtube
+    handle_or_url: "https://www.youtube.com/@ejemplo_canal_dos"   # DUMMY: reemplazar
+    niche_tag: nicho_ejemplo_b
+    active: false
+    notes: "Ejemplo dummy; no es un canal real."

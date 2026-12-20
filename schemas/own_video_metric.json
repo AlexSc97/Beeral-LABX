@@ -1,0 +1,126 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local/schemas/own_video_metric.json",
+  "title": "own_video_metric",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "captured_at",
+    "source",
+    "own_video_id",
+    "platform",
+    "published_at",
+    "niche_tag",
+    "hook_variant",
+    "hypothesis_tested",
+    "views_24h",
+    "views_72h",
+    "viewed_vs_swiped_pct",
+    "apv_pct",
+    "avg_view_duration_sec",
+    "verdict",
+    "duration_sec",
+    "reference_video_ids"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "captured_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$"
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1
+    },
+    "own_video_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "platform": {
+      "enum": [
+        "youtube",
+        "tiktok",
+        "instagram"
+      ]
+    },
+    "published_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$"
+    },
+    "niche_tag": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]+$"
+    },
+    "hook_variant": {
+      "type": "string",
+      "minLength": 1
+    },
+    "hypothesis_tested": {
+      "type": "string",
+      "minLength": 1
+    },
+    "views_24h": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "null si aún no han pasado 24h"
+    },
+    "views_72h": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "null si aún no han pasado 72h"
+    },
+    "viewed_vs_swiped_pct": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 100
+    },
+    "apv_pct": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0,
+      "maximum": 1000
+    },
+    "avg_view_duration_sec": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "verdict": {
+      "enum": [
+        "pendiente",
+        "confirmada",
+        "refutada",
+        "inconclusa"
+      ]
+    },
+    "duration_sec": {
+      "type": "number",
+      "minimum": 0
+    },
+    "reference_video_ids": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}
