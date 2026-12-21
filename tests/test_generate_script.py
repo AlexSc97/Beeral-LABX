@@ -287,3 +287,123 @@ def test_discover_extract_reports_filtra_video_ids(tmp_path):
 def test_esc_cell_markdown():
     assert gs._esc_cell("a|b\nc") == "a\\|b c"
     assert gs._esc_cell(None) == ""
+
+
+# --- control de reasoning-effort ---------------------------------------------------
+
+def run_id_for(dt):
+    return "script_" + dt.strftime("%Y%m%dT%H%M%SZ")
+
+
+def make_fake_openrouter_capturing(w_data=None, a_data=None, with_usage=True):
+    """Fake de call_llm que registra (modelo, payload) y devuelve envelopes."""
+    w_data = w_data if w_data is not None else writer_data()
+    a_data = a_data if a_data is not None else auditor_data()
+    calls = []
+
+    def fake(provider_cfg, model, payload):
+        calls.append((model, payload))
+        data = w_data if model == W_MODEL else a_data
+        if with_usage:
+            return envelope(data)
+        return {"choices": [{"message": {"content": json.dumps(data, ensure_ascii=False)}}]}
+
+    return fake, calls
+
+
+@pytest.mark.parametrize("effort,expected_tokens", [
+    ("none", 2500),
+    ("low", 4500),
+    ("medium", 7000),
+    ("high", 10000),
+])
+def test_multiplicador_tokens_salida_por_effort(effort, expected_tokens):
+    assert gs.writer_output_tokens_est(effort) == expected_tokens
+
+
+def test_multiplicador_rechaza_effort_invalido():
+    with pytest.raises(ValueError):
+        gs.writer_output_tokens_est("ultra")
+
+
+def test_flag_reasoning_effort_default_low_y_opciones(tmp_path):
+    pc = write_pattern_card(tmp_path, "pc.json", pattern_card())
+    cfg = write_cfg(tmp_path)
+    args = build_args(tmp_path, cfg, [pc])
+    assert args.reasoning_effort == "low"
+
+    args = build_args(tmp_path, cfg, [pc], ["--reasoning-effort", "high"])
+    assert args.reasoning_effort == "high"
+
+    with pytest.raises(SystemExit):
+        gs.parse_args(["--pattern-cards", pc, "--topic", "t", "--niche", "n",
+                       "--angle", "a", "--reasoning-effort", "ultra"])
+
+
+def test_payload_writer_reasoning_y_auditor_sin(tmp_path, monkeypatch):
+    pc = write_pattern_card(tmp_path, "pc.json", pattern_card())
+    cfg = write_cfg(tmp_path)
+    fake, calls = make_fake_openrouter_capturing()
+    monkeypatch.setattr(gs, "call_llm", fake)
+
+    args = build_args(tmp_path, cfg, [pc], ["--reasoning-effort", "high"])
+    assert gs.run(args, root=tmp_path, env={"OPENROUTER_API_KEY": "k", "MAX_DAILY_USD": "1.0"}) == 0
+
+    assert len(calls) == 2
+    writer_model, writer_payload = calls[0]
+    auditor_model, auditor_payload = calls[1]
+    assert writer_model == W_MODEL
+    assert writer_payload["reasoning"] == {"reasoning": {"effort": "high"}}
+    assert auditor_model == A_MODEL
+    assert "reasoning" not in auditor_payload
+
+
+def test_invoke_llm_no_enviar_reasoning_a_modelo_no_razonador(monkeypatch):
+    captured = {}
+
+    def fake(provider_cfg, model, payload):
+        captured["payload"] = payload
+        return envelope(auditor_data())
+
+    monkeypatch.setattr(gs, "call_llm", fake)
+    gs.invoke_llm({}, A_MODEL, "sys", "user", reasoning_effort="high")
+    assert "reasoning" not in captured["payload"]
+
+
+def test_estimado_writer_usa_multiplicador_alto_vs_bajo(tmp_path, monkeypatch):
+    pc = write_pattern_card(tmp_path, "pc.json", pattern_card())
+    cfg = write_cfg(tmp_path)
+    # Sin usage: el estimado post-hoc debe caer en el multiplo, no en 2500 tokens fijos.
+    monkeypatch.setattr(gs, "call_llm", make_fake_openrouter_capturing(with_usage=False)[0])
+    env = {"OPENROUTER_API_KEY": "k", "MAX_DAILY_USD": "1.0"}
+
+    low_args = build_args(tmp_path, cfg, [pc], ["--reasoning-effort", "low"])
+    high_args = build_args(tmp_path, cfg, [pc], ["--reasoning-effort", "high"])
+    assert gs.run(low_args, root=tmp_path, env=env, now_fn=lambda: T0) == 0
+    assert gs.run(high_args, root=tmp_path, env=env,
+                 now_fn=lambda: T0 + timedelta(seconds=1)) == 0
+
+    low_summary = json.loads((tmp_path / "runs" / run_id_for(T0) / "script_summary.json").read_text(encoding="utf-8"))
+    high_summary = json.loads((tmp_path / "runs" / run_id_for(T0 + timedelta(seconds=1)) /
+                              "script_summary.json").read_text(encoding="utf-8"))
+
+    pcs = gs.load_pattern_cards([pc])
+    tc = gs.build_target_constraints(pcs, high_args.target_duration)
+    target_scenes = max(3, round(high_args.target_duration / tc["max_avg_shot_sec"]))
+    writer_user = gs.build_writer_user_prompt(high_args, pcs, tc, target_scenes)
+    in_tokens = gs.estimate_tokens(gs.WRITER_SYSTEM_PROMPT) + gs.estimate_tokens(writer_user)
+
+    expected_low = gs.estimate_usd(W_MODEL, in_tokens, gs.writer_output_tokens_est("low"), provider="openrouter")
+    expected_high = gs.estimate_usd(W_MODEL, in_tokens, gs.writer_output_tokens_est("high"), provider="openrouter")
+    assert low_summary["reasoning_effort"] == "low"
+    assert high_summary["reasoning_effort"] == "high"
+    assert low_summary["writer_output_tokens_est"] == 4500
+    assert high_summary["writer_output_tokens_est"] == 10000
+    assert low_summary["writer"]["estimated_usd"] == pytest.approx(expected_low)
+    assert high_summary["writer"]["estimated_usd"] == pytest.approx(expected_high)
+    assert high_summary["writer"]["estimated_usd"] > low_summary["writer"]["estimated_usd"] * 2
+
+    auditor_pre = gs.estimate_usd(A_MODEL,
+                                 gs.estimate_tokens(gs.AUDITOR_SYSTEM_PROMPT) + gs.AUDITOR_INPUT_DRAFT_EST,
+                                 gs.AUDITOR_OUTPUT_TOKENS_EST, provider="openrouter")
+    assert high_summary["pre_run_estimated_usd"] == pytest.approx(expected_high + auditor_pre)

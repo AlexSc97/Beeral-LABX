@@ -73,6 +73,27 @@ WRITER_OUTPUT_TOKENS_EST = 2500    # storyboard JSON del guionista (incluye razo
 AUDITOR_OUTPUT_TOKENS_EST = 1100   # adversarial_audit JSON del auditor
 AUDITOR_INPUT_DRAFT_EST = 900      # ~ tamanio del borrador que se reenvia al auditor
 
+# Multiplicador sobre WRITER_OUTPUT_TOKENS_EST por nivel de razonamiento. El guionista
+# razona mas -> mas tokens de salida (y mas coste), asi que la estimacion debe reflejarlo.
+REASONING_EFFORT_MULTIPLIERS = {
+    "none": 1.0,
+    "low": 1.8,
+    "medium": 2.8,
+    "high": 4.0,
+}
+
+# Modelos razonadores que aceptan el parametro `reasoning` de Nous Portal.
+# El flash de DeepSeek V4 no razona: no se le debe enviar el parametro.
+REASONING_MODEL_PATTERNS = (
+    "deepseek-r1",
+    "deepseek-r2",
+    "deepseek-reasoner",
+    "deepseek-v4-pro",
+    "o1",
+    "o3",
+    "o4",
+)
+
 # Fallbacks seguros si una physical_metric viene null en todas las referencias.
 DEFAULT_CONSTRAINT_FALLBACKS = {
     "max_avg_shot_sec": 3.0,
@@ -94,7 +115,9 @@ WRITER_SYSTEM_PROMPT = (
     "Concision: visual_prompt, audio_sfx y camera_or_transition deben ser breves (<=20 palabras cada uno). "
     "El numero de escenas debe quedar dentro del rango target_scenes indicado en el prompt del usuario. "
     "Los primeros 3 segundos deben ajustarse a target_wpm_first_3s con un margen de ±15% "
-    "(para 220 WPM, unas 9-12 palabras en los primeros 3 segundos)."
+    "(para 220 WPM, unas 9-12 palabras en los primeros 3 segundos). "
+    "Prohibido tono de documental escolar, nostalgia repetitiva o moralejas genéricas al final; "
+    "cada bloque debe escalar el conflicto principal sin retroceder.\n"
 )
 
 AUDITOR_SYSTEM_PROMPT = (
@@ -135,6 +158,26 @@ def estimate_usd(model: str, tokens_in: int, tokens_out: int, provider: str = "o
         raise ConfigError(f"modelo {model!r} no registrado en MODEL_PRICES_BY_PROVIDER[{provider!r}]")
     pin, pout = prices[model]
     return (tokens_in * pin + tokens_out * pout) / 1_000_000.0
+
+
+def is_reasoning_model(model: str) -> bool:
+    """True si el modelo razona y por tanto acepta el parametro de esfuerzo."""
+    m = model.lower()
+    return any(pattern in m for pattern in REASONING_MODEL_PATTERNS)
+
+
+def writer_output_tokens_est(reasoning_effort: str) -> int:
+    """Tokens de salida estimados del guionista para un nivel de reasoning."""
+    if reasoning_effort not in REASONING_EFFORT_MULTIPLIERS:
+        raise ValueError(f"reasoning_effort invalido: {reasoning_effort!r}")
+    return int(round(WRITER_OUTPUT_TOKENS_EST * REASONING_EFFORT_MULTIPLIERS[reasoning_effort]))
+
+
+def build_reasoning_param(model: str, reasoning_effort: str | None) -> dict | None:
+    """Parametro de razonamiento para Nous Portal, o None si el modelo no razona."""
+    if not reasoning_effort or not is_reasoning_model(model):
+        return None
+    return {"reasoning": {"effort": reasoning_effort}}
 
 
 def resolve_max_usd(args_max_usd, cfg: dict, env_max_usd) -> float:
@@ -356,7 +399,8 @@ def parse_llm_response(resp: dict) -> dict:
     return content
 
 
-def invoke_llm(provider_cfg: dict, model: str, system_prompt: str, user_prompt: str) -> dict:
+def invoke_llm(provider_cfg: dict, model: str, system_prompt: str, user_prompt: str,
+               reasoning_effort: str | None = None) -> dict:
     payload = {
         "model": model,
         "messages": [
@@ -365,6 +409,9 @@ def invoke_llm(provider_cfg: dict, model: str, system_prompt: str, user_prompt: 
         ],
         "response_format": {"type": "json_object"},
     }
+    reasoning = build_reasoning_param(model, reasoning_effort)
+    if reasoning is not None:
+        payload["reasoning"] = reasoning
     resp = call_llm(provider_cfg, model, payload)
     data = parse_llm_response(resp)
     usage = resp.get("usage", {}) or {}
@@ -462,10 +509,11 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
 
     target_constraints = build_target_constraints(pattern_cards, args.target_duration)
     target_scenes = max(3, round(args.target_duration / target_constraints["max_avg_shot_sec"]))
+    writer_tokens_out_est = writer_output_tokens_est(args.reasoning_effort)
     writer_user = build_writer_user_prompt(args, pattern_cards, target_constraints, target_scenes)
     writer_est = estimate_usd(args.writer_model,
                               estimate_tokens(WRITER_SYSTEM_PROMPT) + estimate_tokens(writer_user),
-                              WRITER_OUTPUT_TOKENS_EST, provider=provider_name)
+                              writer_tokens_out_est, provider=provider_name)
     auditor_est_pre = estimate_usd(args.auditor_model,
                                    estimate_tokens(AUDITOR_SYSTEM_PROMPT) + AUDITOR_INPUT_DRAFT_EST,
                                    AUDITOR_OUTPUT_TOKENS_EST, provider=provider_name)
@@ -475,6 +523,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         print(f"[dry-run] topic={args.topic!r} niche={args.niche} platform={args.platform}")
         print(f"[dry-run] pattern_cards={len(pattern_cards)} referencias")
         print(f"[dry-run] writer={args.writer_model} auditor={args.auditor_model} provider={provider_name}")
+        print(f"[dry-run] reasoning_effort={args.reasoning_effort} "
+              f"writer_output_tokens_est={writer_tokens_out_est}")
         print(f"[dry-run] target_constraints={json.dumps(target_constraints, ensure_ascii=False)}")
         print(f"[dry-run] target_scenes={target_scenes} (rango {max(3, target_scenes - 2)}..{target_scenes + 2})")
         print(f"[dry-run] max_usd={max_usd} combinado_estimado={combined_est:.6f} USD")
@@ -489,7 +539,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
 
     provider_cfg = resolve_provider(env, args.provider)
 
-    writer = invoke_llm(provider_cfg, args.writer_model, WRITER_SYSTEM_PROMPT, writer_user)
+    writer = invoke_llm(provider_cfg, args.writer_model, WRITER_SYSTEM_PROMPT, writer_user,
+                        reasoning_effort=args.reasoning_effort)
     writer_data = writer["data"]
     scenes = writer_data.get("scenes")
     hook_variant = writer_data.get("hook_variant")
@@ -519,7 +570,7 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     writer_actual_usd = writer["actual_usd"]
     if writer_actual_usd is None:
         w_in = w_tokens_in if w_tokens_in is not None else (estimate_tokens(WRITER_SYSTEM_PROMPT) + estimate_tokens(writer_user))
-        w_out = w_tokens_out if w_tokens_out is not None else WRITER_OUTPUT_TOKENS_EST
+        w_out = w_tokens_out if w_tokens_out is not None else writer_tokens_out_est
         writer_actual_usd = estimate_usd(args.writer_model, w_in, w_out, provider=provider_name)
 
     draft = {"hook_variant": hook_variant, "hypothesis_tested": hypothesis_tested, "scenes": scenes}
@@ -585,7 +636,7 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
 
     # Estimados post-hoc con tokens reales (a precio de lista del proveedor).
     w_in_actual = w_tokens_in if w_tokens_in is not None else (estimate_tokens(WRITER_SYSTEM_PROMPT) + estimate_tokens(writer_user))
-    w_out_actual = w_tokens_out if w_tokens_out is not None else WRITER_OUTPUT_TOKENS_EST
+    w_out_actual = w_tokens_out if w_tokens_out is not None else writer_tokens_out_est
     writer_estimated_usd = estimate_usd(args.writer_model, w_in_actual, w_out_actual, provider=provider_name)
     a_in_actual = a_tokens_in if a_tokens_in is not None else a_in_est
     a_out_actual = a_tokens_out if a_tokens_out is not None else AUDITOR_OUTPUT_TOKENS_EST
@@ -597,6 +648,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         "writer_model": args.writer_model,
         "auditor_model": args.auditor_model,
         "provider": provider_name,
+        "reasoning_effort": args.reasoning_effort,
+        "writer_output_tokens_est": writer_tokens_out_est,
         "pre_run_estimated_usd": combined_est,
         "writer": {
             "tokens_in": w_tokens_in, "tokens_out": w_tokens_out,
@@ -634,6 +687,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--config", default=str(PROJECT_ROOT / "config" / "scoring.yaml"), help="ruta a scoring.yaml")
     p.add_argument("--ref-transcripts", nargs="*", default=None, help="transcripciones de referencia extra (extract_report.json o texto)")
     p.add_argument("--provider", default="auto", choices=["auto", "openrouter", "nous"], help="proveedor LLM (auto: OpenRouter si hay OPENROUTER_API_KEY, si no Nous)")
+    p.add_argument("--reasoning-effort", choices=["none", "low", "medium", "high"], default="low",
+                   help="esfuerzo de razonamiento del guionista (modelos razonadores); default low")
     p.add_argument("--dry-run", action="store_true", help="valida insumos y presupuesto sin llamar al LLM")
     return p.parse_args(argv)
 
