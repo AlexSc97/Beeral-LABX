@@ -1,8 +1,10 @@
 """Tests de scripts/rank_outliers.py con datos sinteticos. Cero red, SQLite en tmp_path."""
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+import yaml
 
 import db
 import rank_outliers as ro
@@ -173,3 +175,97 @@ def test_7_determinismo_empates_video_id(tmp_path):
     ])
     ranked, _, _ = ro.compute_ranking(conn, cfg)
     assert [e["video_id"] for e in ranked] == ["vid_a", "vid_b"]
+
+
+# --- parches de auditoria: atomicidad, contratos de salida, bordes defensivos -------------------
+
+def write_cfg(tmp_path, **over):
+    cfg = {
+        "scoring_config_version": "1.1.0",
+        "weights": {"outlier": 0.45, "velocity": 0.35, "engagement": 0.20},
+        "min_age_hours": 0,
+        "age_buffer_hours": 2,
+        "min_views_for_ranking": 0,
+        "min_channel_sample_size": 1,
+    }
+    cfg.update(over)
+    p = tmp_path / "scoring.yaml"
+    p.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    return str(p)
+
+
+def test_atomicidad_cero_filas_si_falla_esquema(tmp_path, monkeypatch):
+    conn = make_conn(tmp_path)
+    pub = iso(T0 - timedelta(hours=24))
+    cap = iso(T0)
+    seed(conn, [snap("v1", "UCc", "@c", 1000, pub, cap), snap("v2", "UCc", "@c", 2000, pub, cap)])
+    conn.close()
+    cfg_path = write_cfg(tmp_path)
+
+    real = ro.validate_record
+    n = {"c": 0}
+
+    def flaky(validator, record):
+        n["c"] += 1
+        if n["c"] == 2:
+            raise ro.SchemaValidationError("fallo inyectado")
+        return real(validator, record)
+
+    monkeypatch.setattr(ro, "validate_record", flaky)
+
+    with pytest.raises(ro.SchemaValidationError):
+        ro.run(ro.parse_args(["--db", str(tmp_path / "radar.sqlite"), "--config", cfg_path]),
+               root=tmp_path)
+
+    conn2 = db.connect(tmp_path / "radar.sqlite")
+    assert conn2.execute("SELECT COUNT(*) FROM outlier_opportunities").fetchone()[0] == 0
+    conn2.close()
+
+
+def test_ranking_json_valida_contra_esquema(tmp_path):
+    conn = make_conn(tmp_path)
+    pub = iso(T0 - timedelta(hours=24))
+    cap = iso(T0)
+    seed(conn, [snap("v1", "UCc", "@c", 1000, pub, cap), snap("v2", "UCc", "@c", 2000, pub, cap)])
+    conn.close()
+    cfg_path = write_cfg(tmp_path)
+    ro.run(ro.parse_args(["--db", str(tmp_path / "radar.sqlite"), "--config", cfg_path]), root=tmp_path)
+
+    runs = sorted((tmp_path / "runs").iterdir())
+    ranking = json.loads((runs[-1] / "ranking.json").read_text(encoding="utf-8"))
+    validator = ro.load_validator()
+    assert len(ranking["ranked"]) == 2
+    for item in ranking["ranked"]:
+        ro.validate_record(validator, item)  # no lanza => conforme al esquema
+
+
+def test_parse_iso_microsegundos():
+    dt = ro.parse_iso("2026-12-20T10:00:00.123456Z")
+    assert dt.microsecond == 123456
+    assert dt.tzinfo is not None
+
+
+def test_pesos_negativos_y_config_incompleta(tmp_path):
+    with pytest.raises(ro.ConfigError):
+        ro.validate_weights({"outlier": -0.1, "velocity": 0.9, "engagement": 0.2})
+    p = tmp_path / "bad.yaml"
+    p.write_text(yaml.safe_dump({"scoring_config_version": "1.1.0",
+                                 "weights": {"outlier": 0.45, "velocity": 0.35, "engagement": 0.20}}),
+                 encoding="utf-8")
+    with pytest.raises(ro.ConfigError):
+        ro.load_scoring_config(p)
+
+
+def test_max_age_days(tmp_path):
+    conn = make_conn(tmp_path)
+    cfg = base_cfg()
+    pub_old = iso(T0 - timedelta(days=30))
+    pub_new = iso(T0 - timedelta(days=1))
+    cap = iso(T0)
+    seed(conn, [
+        snap("old", "UCc", "@c", 1000, pub_old, cap),
+        snap("new", "UCc", "@c", 1000, pub_new, cap),
+    ])
+    ranked, excluded, _ = ro.compute_ranking(conn, cfg, max_age_days=7)
+    assert {e["video_id"] for e in ranked} == {"new"}
+    assert excluded["too_old"] == 1

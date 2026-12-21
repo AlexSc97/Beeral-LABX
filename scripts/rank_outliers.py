@@ -43,13 +43,20 @@ def utc_iso(dt: datetime) -> str:
 
 
 def parse_iso(s: str) -> datetime:
-    return datetime.strptime(s.replace("Z", "+00:00"), "%Y-%m-%dT%H:%M:%S%z")
+    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+REQUIRED_KEYS = ("scoring_config_version", "min_channel_sample_size", "min_age_hours",
+                 "age_buffer_hours", "min_views_for_ranking")
 
 
 def validate_weights(weights: dict) -> None:
     missing = [k for k in WEIGHT_KEYS if k not in weights]
     if missing:
         raise ConfigError(f"faltan pesos en scoring.yaml: {missing}")
+    for k in WEIGHT_KEYS:
+        if weights[k] < 0:
+            raise ConfigError(f"peso negativo no permitido: {k}={weights[k]}")
     total = sum(float(weights[k]) for k in WEIGHT_KEYS)
     if abs(total - 1.0) > 1e-6:
         raise ConfigError(f"pesos no suman 1.0 (suman {total}): {weights}")
@@ -59,6 +66,9 @@ def load_scoring_config(path: Path) -> dict:
     data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ConfigError("scoring.yaml debe ser un mapa")
+    missing = [k for k in REQUIRED_KEYS if k not in data]
+    if missing:
+        raise ConfigError(f"faltan claves en scoring.yaml: {missing}")
     validate_weights(data.get("weights", {}))
     return data
 
@@ -78,8 +88,8 @@ def load_snapshots(conn):
 
 
 def load_niche(conn) -> dict:
-    return {r["channel_id"]: r["niche_tag"]
-            for r in conn.execute("SELECT channel_id, niche_tag FROM channels")}
+    return {(r["platform"], r["channel_id"]): r["niche_tag"]
+            for r in conn.execute("SELECT platform, channel_id, niche_tag FROM channels")}
 
 
 def median(values: list[float]) -> float:
@@ -111,24 +121,27 @@ def compute_acceleration(snaps: list[dict], published: datetime, age_buffer: flo
     if dt_hours < 1.0:
         return None
     prev_age_hours = (parse_iso(prev["captured_at"]) - published).total_seconds() / 3600.0
-    v_prev = prev["views"] / (prev_age_hours + age_buffer)
+    denom = prev_age_hours + age_buffer
+    if denom <= 0:
+        return None
+    v_prev = prev["views"] / denom
     if v_prev <= 0:
         return None
     v_interval = max(0.0, curr["views"] - prev["views"]) / dt_hours
     return v_interval / v_prev
 
 
-def compute_ranking(conn, cfg, niche: str | None = None):
+def compute_ranking(conn, cfg, niche: str | None = None, max_age_days: float | None = None):
     """Devuelve (ranked, excluded, total_videos). ranked: lista de dicts con rank asignado."""
     latest, history = load_snapshots(conn)
     niche_map = load_niche(conn)
 
     # mediana y tamano de muestra por canal, sobre TODOS los videos (antes de filtrar)
-    channel_videos: dict[str, list[dict]] = {}
+    channel_videos: dict[tuple, list[dict]] = {}
     for d in latest.values():
-        channel_videos.setdefault(d["channel_id"], []).append(d)
-    channel_median = {cid: median([v["views"] for v in vids]) for cid, vids in channel_videos.items()}
-    channel_sample = {cid: len(vids) for cid, vids in channel_videos.items()}
+        channel_videos.setdefault((d["platform"], d["channel_id"]), []).append(d)
+    channel_median = {k: median([v["views"] for v in vids]) for k, vids in channel_videos.items()}
+    channel_sample = {k: len(vids) for k, vids in channel_videos.items()}
 
     min_sample = cfg["min_channel_sample_size"]
     min_age = cfg["min_age_hours"]
@@ -136,17 +149,17 @@ def compute_ranking(conn, cfg, niche: str | None = None):
     min_views = cfg["min_views_for_ranking"]
 
     excluded = {"channel_sample_size": 0, "channel_median_views_zero": 0,
-                "unknown_published_at": 0, "too_young": 0, "below_min_views": 0}
+                "unknown_published_at": 0, "too_young": 0, "too_old": 0, "below_min_views": 0}
 
     eligible: list[dict] = []
     for d in latest.values():
-        cid = d["channel_id"]
-        if niche is not None and niche_map.get(cid) != niche:
+        key = (d["platform"], d["channel_id"])
+        if niche is not None and niche_map.get(key) != niche:
             continue
-        if channel_sample[cid] < min_sample:
+        if channel_sample[key] < min_sample:
             excluded["channel_sample_size"] += 1
             continue
-        if channel_median[cid] <= 0:
+        if channel_median[key] <= 0:
             excluded["channel_median_views_zero"] += 1
             continue
         if d["published_at_precision"] == "unknown":
@@ -158,11 +171,14 @@ def compute_ranking(conn, cfg, niche: str | None = None):
         if age_hours < min_age:
             excluded["too_young"] += 1
             continue
+        if max_age_days is not None and age_hours / 24.0 > max_age_days:
+            excluded["too_old"] += 1
+            continue
         if d["views"] < min_views:
             excluded["below_min_views"] += 1
             continue
 
-        median_views = channel_median[cid]
+        median_views = channel_median[key]
         outlier_ratio = d["views"] / median_views
         velocity = d["views"] / (age_hours + age_buffer)
         likes, comments = d["likes"], d["comments"]
@@ -175,16 +191,16 @@ def compute_ranking(conn, cfg, niche: str | None = None):
         eligible.append({
             "video_id": d["video_id"],
             "platform": d["platform"],
-            "channel_id": cid,
+            "channel_id": d["channel_id"],
             "channel_handle": d["channel_handle"],
-            "niche_tag": niche_map.get(cid),
+            "niche_tag": niche_map.get(key),
             "title": d["title"],
             "url": d["url"],
             "views": d["views"],
             "duration_sec": d["duration_sec"],
             "age_hours": age_hours,
             "channel_median_views": median_views,
-            "channel_sample_size": channel_sample[cid],
+            "channel_sample_size": channel_sample[key],
             "outlier_ratio": outlier_ratio,
             "velocity_per_hour": velocity,
             "engagement_rate": engagement,
@@ -250,14 +266,15 @@ def validate_record(validator, record) -> None:
 def print_table(ranked: list[dict], top: int) -> None:
     print(f"\nTop {min(top, len(ranked))} outliers (de {len(ranked)} elegibles):")
     print(f"{'rank':>4} {'niche':<18} {'handle':<18} {'video_id':<12} {'views':>8} {'median':>9} "
-          f"{'outlier':>8} {'vel/h':>8} {'eng':>8} {'score':>6}  title")
+          f"{'outlier':>8} {'vel/h':>8} {'eng':>8} {'age_d':>7} {'score':>6}  title")
     for e in ranked[:top]:
         eng = f"{e['engagement_rate']:.4f}" if e["engagement_rate"] is not None else "None"
+        age_d = e["age_hours"] / 24.0
         title = (e["title"] or "")[:40]
         print(f"{e['rank']:>4} {(e['niche_tag'] or ''):<18} {(e['channel_handle'] or ''):<18} "
               f"{e['video_id']:<12} {e['views']:>8} {e['channel_median_views']:>9.1f} "
               f"{e['outlier_ratio']:>8.2f} {e['velocity_per_hour']:>8.2f} {eng:>8} "
-              f"{e['composite_score']:>6.3f}  {title}")
+              f"{age_d:>7.1f} {e['composite_score']:>6.3f}  {title}")
 
 
 def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT_ROOT,
@@ -270,7 +287,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     dbp = db_path or (Path(args.db) if Path(args.db).is_absolute() else root / args.db)
     conn = db.connect(dbp)
 
-    ranked, excluded, total_videos = compute_ranking(conn, cfg, niche=args.niche)
+    ranked, excluded, total_videos = compute_ranking(conn, cfg, niche=args.niche,
+                                                     max_age_days=args.max_age_days)
 
     if args.dry_run:
         print_table(ranked, args.top)
@@ -278,15 +296,21 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         conn.close()
         return 0
 
+    # validacion atomica: construir y validar TODO antes de tocar SQLite o runs/
     validator = load_validator()
-    for e in ranked:
-        rec = build_schema_record(e, captured_at, cfg["scoring_config_version"])
+    records = [build_schema_record(e, captured_at, cfg["scoring_config_version"]) for e in ranked]
+    for rec in records:
         validate_record(validator, rec)
+
+    for rec in records:
         db.insert_outlier_opportunity(conn, run_id, rec)
 
     runs_dir = root / "runs" / run_id
     runs_dir.mkdir(parents=True, exist_ok=True)
     (runs_dir / "ranking.json").write_text(
+        json.dumps({"run_id": run_id, "scoring_config_version": cfg["scoring_config_version"],
+                    "ranked": records}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (runs_dir / "ranking_view.json").write_text(
         json.dumps({"run_id": run_id, "scoring_config_version": cfg["scoring_config_version"],
                     "ranked": ranked}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     summary = {
@@ -314,6 +338,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--config", default=str(PROJECT_ROOT / "config" / "scoring.yaml"), help="ruta a scoring.yaml")
     p.add_argument("--niche", default=None, help="filtro opcional por niche_tag")
     p.add_argument("--top", type=int, default=15, help="cuantos imprimir en la tabla (default 15)")
+    p.add_argument("--max-age-days", type=float, default=None,
+                   help="excluye videos con age_hours/24 > este valor (motivo 'too_old')")
     p.add_argument("--dry-run", action="store_true", help="calcula e imprime sin escribir en SQLite ni runs/")
     args = p.parse_args(argv)
     if args.top < 1:
@@ -327,6 +353,9 @@ def main(argv=None) -> int:
         return run(args)
     except ConfigError as e:
         print(f"ERROR de configuracion: {e}", file=sys.stderr)
+        return 2
+    except SchemaValidationError as e:
+        print(f"ERROR de validacion de esquema: {e}", file=sys.stderr)
         return 2
 
 
