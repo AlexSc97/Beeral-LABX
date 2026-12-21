@@ -174,10 +174,14 @@ def writer_output_tokens_est(reasoning_effort: str) -> int:
 
 
 def build_reasoning_param(model: str, reasoning_effort: str | None) -> dict | None:
-    """Parametro de razonamiento para Nous Portal, o None si el modelo no razona."""
+    """Valor del parametro `reasoning` para Nous Portal, o None si el modelo no razona.
+
+    Devuelve el objeto que va bajo la clave `reasoning` del payload (p. ej.
+    {"effort": "low"}), NO la clave completa: invoke_llm lo asigna a payload["reasoning"].
+    """
     if not reasoning_effort or not is_reasoning_model(model):
         return None
-    return {"reasoning": {"effort": reasoning_effort}}
+    return {"effort": reasoning_effort}
 
 
 def resolve_max_usd(args_max_usd, cfg: dict, env_max_usd) -> float:

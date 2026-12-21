@@ -353,7 +353,7 @@ def test_payload_writer_reasoning_y_auditor_sin(tmp_path, monkeypatch):
     writer_model, writer_payload = calls[0]
     auditor_model, auditor_payload = calls[1]
     assert writer_model == W_MODEL
-    assert writer_payload["reasoning"] == {"reasoning": {"effort": "high"}}
+    assert writer_payload["reasoning"] == {"effort": "high"}
     assert auditor_model == A_MODEL
     assert "reasoning" not in auditor_payload
 
