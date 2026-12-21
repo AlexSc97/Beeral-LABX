@@ -21,6 +21,25 @@ FAKE_WORDS = [
     {"word": " tendrías", "start": 1.31, "end": 1.90},
 ]
 
+# Eventos WordBoundary simulados (relativos al audio crudo de cada escena, ya en segundos)
+WORDS_BY_TEXT = {
+    "Si fueras un ajolote, tendrías el superpoder biológico más roto.": [
+        {"word": "Si", "start": 0.00, "end": 0.22},
+        {"word": "fueras", "start": 0.22, "end": 0.50},
+        {"word": "un", "start": 0.50, "end": 0.62},
+        {"word": "ajolote,", "start": 0.62, "end": 1.10},
+    ],
+    "Regeneras patas, ojos y hasta neuronas.": [
+        {"word": "Regeneras", "start": 0.00, "end": 0.40},
+        {"word": "patas,", "start": 0.40, "end": 0.70},
+    ],
+    "Pero el agua de Xochimilco ya no es agua.": [
+        {"word": "Pero", "start": 0.00, "end": 0.20},
+    ],
+}
+ACTIVE_OPEN = "{\\c&H0033E0FF&}"
+ACTIVE_CLOSE = "{\\c&H00FFFFFF&}"
+
 
 # ------------------------------------------------------------------------------------ fixtures
 def storyboard(scenes=None, **over):
@@ -137,6 +156,17 @@ def fake_tts(calls=None):
     return _synth
 
 
+def fake_tts_boundary(calls=None):
+    """edge-tts simulado: devuelve eventos WordBoundary relativos por escena (sin red)."""
+    calls = calls if calls is not None else []
+
+    def _synth(text, voice, rate, out_path):
+        calls.append({"text": text, "voice": voice, "rate": rate})
+        Path(out_path).write_bytes(b"MP3")
+        return [dict(w) for w in WORDS_BY_TEXT.get(text, [])]
+    return _synth
+
+
 def patch_tools(monkeypatch, **kwargs):
     calls = []
     monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd(calls=calls, **kwargs))
@@ -225,28 +255,42 @@ def test_build_ass_titulo_y_palabras():
     assert fields[7] == "-1"            # Bold
     assert fields[15] == "3"            # BorderStyle 3 = caja opaca/semitransparente
     assert fields[18] == "8"            # Alignment 8 = top-center
-    assert "&H8C000000" in top_style   # fondo negro ~45% opaco
-    # subtitulos abajo: negrita blanca con borde negro
+    assert fields[21] == "140"          # MarginV seguro de la barra superior
+    assert "&H8C000000" in top_style    # fondo negro ~45% opaco
+    # subtitulos en zona segura: bloque de hasta 3 palabras, palabra activa amarilla sobre blanco
     words_style = next(line for line in ass.splitlines() if line.startswith("Style: Words,"))
     wfields = words_style.split(",")
     assert wfields[1] == "DejaVu Sans"
-    assert wfields[3] == "&H00FFFFFF"  # blanco
-    assert wfields[5] == "&H00000000"  # borde negro
+    assert wfields[3] == "&H0033E0FF"   # #FFE033 (amarillo) para la palabra activa
+    assert wfields[4] == "&H00FFFFFF"   # blanco para el resto
+    assert wfields[5] == "&H00000000"   # contorno negro
     assert wfields[7] == "-1" and wfields[18] == "2"
+    assert wfields[16] == "8"           # contorno grueso
+    assert wfields[21] == "500"         # MarginV zona segura Shorts (480-540)
+    assert 480 <= int(wfields[21]) <= 540
 
     dialogues = [line for line in events if line.startswith("Dialogue:")]
     assert dialogues[0] == "Dialogue: 0,0:00:00.00,0:00:06.00,TopTitle,,0,0,0,,SI FUERAS UN AJOLOTE"
-    # bloques de 1-2 palabras, sincronizados al centesimo
-    assert dialogues[1] == "Dialogue: 0,0:00:00.00,0:00:00.62,Words,,0,0,0,,Si fueras"
-    assert dialogues[2] == "Dialogue: 0,0:00:00.62,0:00:01.31,Words,,0,0,0,,un ajolote"
-    assert dialogues[3] == "Dialogue: 0,0:00:01.31,0:00:01.90,Words,,0,0,0,,tendrías"
-    assert len(dialogues) == 4
+    # bloque 1: "Si fueras un" -> 3 eventos, uno por palabra activa, en el mismo bloque
+    assert dialogues[1] == ("Dialogue: 0,0:00:00.00,0:00:00.24,Words,,0,0,0,,"
+                            f"{ACTIVE_OPEN}Si{ACTIVE_CLOSE} fueras un")
+    assert dialogues[2] == ("Dialogue: 0,0:00:00.24,0:00:00.62,Words,,0,0,0,,"
+                            f"Si {ACTIVE_OPEN}fueras{ACTIVE_CLOSE} un")
+    assert dialogues[3] == ("Dialogue: 0,0:00:00.62,0:00:00.74,Words,,0,0,0,,"
+                            f"Si fueras {ACTIVE_OPEN}un{ACTIVE_CLOSE}")
+    # bloque 2: "ajolote tendrías" arranca donde empieza la palabra, no reinicia en 0
+    assert dialogues[4] == ("Dialogue: 0,0:00:00.74,0:00:01.31,Words,,0,0,0,,"
+                            f"{ACTIVE_OPEN}ajolote{ACTIVE_CLOSE} tendrías")
+    assert dialogues[5] == ("Dialogue: 0,0:00:01.31,0:00:01.90,Words,,0,0,0,,"
+                            f"ajolote {ACTIVE_OPEN}tendrías{ACTIVE_CLOSE}")
+    assert len(dialogues) == 6
 
 
-def test_group_word_blocks_max_dos_palabras_y_orden():
+def test_group_word_blocks_max_tres_palabras_y_orden():
     blocks = asm.group_word_blocks(list(reversed(FAKE_WORDS)))
     assert [b["start"] for b in blocks] == sorted(b["start"] for b in blocks)
-    assert all(len(b["text"].split()) <= 2 for b in blocks)
+    assert all(1 <= len(b["words"]) <= 3 for b in blocks)
+    assert all(len(b["text"].split()) <= 3 for b in blocks)
     assert all(b["end"] > b["start"] for b in blocks)
 
 
@@ -340,8 +384,9 @@ def test_corrida_completa_placeholder(root, monkeypatch, capsys):
     assert summary["mp4_size_bytes"] == mp4.stat().st_size
     assert summary["command"]["status"] == "ok"
     assert "ass=subs.ass" in summary["command"]["final_ffmpeg"]
-    assert "loudnorm=I=-14" in summary["command"]["final_ffmpeg"]
+    assert "loudnorm=I=-14" in summary["command"]["audio_master"]
     assert summary["output_ass"].endswith(".ass")
+    assert (out_dir / "master.wav").is_file()
 
     # 3 escenas con voz -> 3 sintesis TTS, en orden
     assert [c["text"][:10] for c in tts_calls] == [s["voiceover_text"][:10] for s in script["scenes"]]
@@ -429,23 +474,36 @@ def test_escena_sin_voz_genera_silencio(root, monkeypatch):
 
 
 # --- herramientas reales con modulos falsos (sin red) -----------------------------------------
-def test_tts_wrapper_pasa_voz_y_rate(root, monkeypatch):
+def test_tts_wrapper_pasa_voz_rate_y_wordboundary(root, monkeypatch):
     captured = {}
 
     class FakeCommunicate:
-        def __init__(self, text, voice, rate):
-            captured.update(text=text, voice=voice, rate=rate)
+        def __init__(self, text, voice, rate, boundary=None):
+            captured.update(text=text, voice=voice, rate=rate, boundary=boundary)
 
-        async def save(self, path):
-            Path(path).write_bytes(b"MP3")
+        async def stream(self):
+            yield {"type": "audio", "data": b"ID3-audio"}
+            yield {"type": "WordBoundary", "offset": 0, "duration": 2400000, "text": "Hola"}
+            yield {"type": "audio", "data": b"-rest"}
+            yield {"type": "WordBoundary", "offset": 2500000, "duration": 3000000, "text": " mundo"}
 
     fake_module = type("edge_tts", (), {"Communicate": FakeCommunicate})
     monkeypatch.setitem(sys.modules, "edge_tts", fake_module)
 
     out = root / "voz.mp3"
-    asm._tts_synthesize("hola mundo", "es-MX-JorgeNeural", "+10%", out)
+    words = asm._tts_synthesize("hola mundo", "es-MX-JorgeNeural", "+10%", out)
     assert out.is_file()
-    assert captured == {"text": "hola mundo", "voice": "es-MX-JorgeNeural", "rate": "+10%"}
+    assert captured == {"text": "hola mundo", "voice": "es-MX-JorgeNeural", "rate": "+10%",
+                        "boundary": "WordBoundary"}
+    assert out.read_bytes() == b"ID3-audio-rest"
+    # ticks de 100ns -> segundos (dividido entre 10_000_000)
+    assert len(words) == 2
+    assert words[0]["word"] == "Hola"
+    assert words[0]["start"] == pytest.approx(0.0)
+    assert words[0]["end"] == pytest.approx(0.24)
+    assert words[1]["word"] == "mundo"             # espacio recortado, texto real de edge-tts
+    assert words[1]["start"] == pytest.approx(0.25)
+    assert words[1]["end"] == pytest.approx(0.55)
 
 
 def test_tts_wrapper_falla_si_no_hay_archivo(root, monkeypatch):
@@ -453,8 +511,9 @@ def test_tts_wrapper_falla_si_no_hay_archivo(root, monkeypatch):
         def __init__(self, *a, **k):
             pass
 
-        async def save(self, path):
-            return None
+        async def stream(self):
+            if False:
+                yield {}
 
     monkeypatch.setitem(sys.modules, "edge_tts", type("edge_tts", (), {"Communicate": FakeCommunicate}))
     with pytest.raises(asm.ToolError):
@@ -491,3 +550,230 @@ def test_whisper_wrapper_cpu_int8_word_timestamps(root, monkeypatch):
     assert captured["language"] == "en"
     assert [w["word"] for w in words] == [" hola", " mundo"]
     assert words[1]["end"] == pytest.approx(0.9)
+
+
+# --- WordBoundary de edge-tts: subtitulos exactos sin Whisper ----------------------------------
+def test_wordboundary_sin_whisper_offsets_por_escena(root, monkeypatch):
+    import json
+    p = write_script(root)
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd())
+    monkeypatch.setattr(asm, "_tts_synthesize", fake_tts_boundary())
+    monkeypatch.setattr(asm, "_whisper_words", lambda *a, **k: pytest.fail("whisper no debe llamarse con WordBoundary"))
+
+    assert asm.run(args_for(p, ["--placeholder-visuals"]), root=root, now_fn=lambda: T0) == 0
+
+    summary = json.loads((root / "runs" / RUN_ID / "render_summary.json").read_text(encoding="utf-8"))
+    assert summary["subtitles"]["word_source"] == "edge-tts-wordboundary"
+    assert summary["subtitles"]["whisper_fallback"] is False
+    assert summary["subtitles"]["words"] == 7
+
+    ass = (root / "runs" / RUN_ID / "output" / "si_fueras_animal_test.ass").read_text(encoding="utf-8")
+    # ortografia exacta del guion (edge-tts devuelve la palabra tal cual, con su coma)
+    assert "ajolote," in ass and "patas," in ass
+    # bloque "Regeneras patas," de la escena 2: offset acumulado 2.0s (duracion real de la escena 1)
+    assert ("Dialogue: 0,0:00:02.00,0:00:02.40,Words,,0,0,0,,"
+            f"{ACTIVE_OPEN}Regeneras{ACTIVE_CLOSE} patas,") in ass
+    # escena 3 arranca en 4.0s -> "Pero" activo de 4.00 a 4.20
+    assert ("Dialogue: 0,0:00:04.00,0:00:04.20,Words,,0,0,0,,"
+            f"{ACTIVE_OPEN}Pero{ACTIVE_CLOSE}") in ass
+
+
+def test_fallback_a_whisper_cuando_no_hay_wordboundary(root, monkeypatch):
+    import json
+    p = write_script(root)
+    whisper_calls = []
+
+    def whisper(master, model, language="es"):
+        whisper_calls.append((str(master), model, language))
+        return list(FAKE_WORDS)
+
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd())
+    monkeypatch.setattr(asm, "_tts_synthesize", fake_tts())          # 0 eventos WordBoundary
+    monkeypatch.setattr(asm, "_whisper_words", whisper)
+
+    assert asm.run(args_for(p, ["--placeholder-visuals"]), root=root, now_fn=lambda: T0) == 0
+
+    assert len(whisper_calls) == 1
+    assert whisper_calls[0][0].endswith("master.wav")
+    summary = json.loads((root / "runs" / RUN_ID / "render_summary.json").read_text(encoding="utf-8"))
+    assert summary["subtitles"]["word_source"] == "faster-whisper"
+    assert summary["subtitles"]["whisper_fallback"] is True
+    assert summary["subtitles"]["words"] == len(FAKE_WORDS)
+
+    ass = (root / "runs" / RUN_ID / "output" / "si_fueras_animal_test.ass").read_text(encoding="utf-8")
+    assert f"{ACTIVE_OPEN}Si{ACTIVE_CLOSE} fueras un" in ass
+
+
+def test_trim_silence_solo_recorta_el_final(root, monkeypatch):
+    calls = []
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd(calls=calls))
+    asm.trim_silence(root / "in.mp3", root / "out.wav")
+    cmd = calls[0][0]
+    af = cmd[cmd.index("-af") + 1]
+    assert af == "areverse,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-45dB,areverse"
+    assert not af.startswith("silenceremove")        # no recorta el silencio inicial
+
+
+# --- puente Audio-First: --export-timing-only -------------------------------------------------
+def test_export_timing_only_genera_manifest_sin_video(root, monkeypatch, capsys):
+    import json
+    p = write_script(root)
+    calls = []
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd(calls=calls))
+    monkeypatch.setattr(asm, "_tts_synthesize", fake_tts_boundary())
+    monkeypatch.setattr(asm, "_whisper_words", lambda *a, **k: pytest.fail("whisper no debe llamarse"))
+
+    assert asm.run(args_for(p, ["--export-timing-only"]), root=root, now_fn=lambda: T0) == 0
+
+    manifest_path = root / "runs" / RUN_ID / "timing_manifest.json"
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    assert manifest["script_id"] == "si_fueras_animal_test"
+    assert manifest["fps"] == 30
+    assert manifest["total_duration_sec"] == pytest.approx(6.0)
+    assert manifest["total_frames"] == 180
+    assert Path(manifest["master_audio_path"]).name == "master.wav"
+    assert Path(manifest["ass_path"]).name == "si_fueras_animal_test.ass"
+    assert (root / manifest["master_audio_path"]).is_file()
+    assert (root / manifest["ass_path"]).is_file()
+
+    scenes = manifest["scenes"]
+    assert [s["scene_index"] for s in scenes] == [1, 2, 3]
+    s1, s2, s3 = scenes
+    assert s1["expected_asset_filename"] == "scene_01.mp4"
+    assert s2["expected_asset_filename"] == "scene_02.mp4"
+    assert s3["expected_asset_filename"] == "scene_03.mp4"
+    # 2.0s por escena (ffprobe simulado) -> 60 frames a 30fps
+    assert s1["start_sec"] == pytest.approx(0.0) and s1["end_sec"] == pytest.approx(2.0)
+    assert s1["duration_sec"] == pytest.approx(2.0) and s1["frames"] == 60
+    assert s2["start_sec"] == pytest.approx(2.0) and s2["frames"] == 60
+    assert s3["start_sec"] == pytest.approx(4.0) and s3["end_sec"] == pytest.approx(6.0)
+    assert sum(s["frames"] for s in scenes) == manifest["total_frames"]
+
+    script = storyboard()
+    assert s1["voiceover_text"] == script["scenes"][0]["voiceover_text"]
+    assert s1["on_screen_text"] == "SUPERPODER BIOLÓGICO"
+    assert s1["visual_prompt"] == "ajolote low-poly"
+    assert s1["audio_sfx"] == "burbuja"
+    assert s1["camera_or_transition"] == "zoom rápido"
+    assert s2["on_screen_text"] == ""
+    assert s2["audio_sfx"] == ""
+
+    # word_timings por escena, con el offset de escena ya aplicado
+    assert s1["word_timings"] == [
+        {"word": "Si", "start_sec": 0.0, "end_sec": 0.22},
+        {"word": "fueras", "start_sec": 0.22, "end_sec": 0.5},
+        {"word": "un", "start_sec": 0.5, "end_sec": 0.62},
+        {"word": "ajolote,", "start_sec": 0.62, "end_sec": 1.1},
+    ]
+    assert s2["word_timings"][0] == {"word": "Regeneras", "start_sec": 2.0, "end_sec": 2.4}
+    assert s3["word_timings"] == [{"word": "Pero", "start_sec": 4.0, "end_sec": 4.2}]
+
+    # no se renderiza video ni se exige --assets-dir
+    out_dir = root / "runs" / RUN_ID / "output"
+    assert not (out_dir / "si_fueras_animal_test.mp4").exists()
+    assert not (root / "runs" / RUN_ID / "render_summary.json").exists()
+    assert not any("zoompan" in " ".join(c[0]) or "0x0B0E14" in " ".join(c[0]) for c in calls)
+
+    out = capsys.readouterr().out
+    assert "timing_manifest.json" in out
+    assert "[ok]" in out
+
+
+def test_export_timing_only_dry_run_sin_disco(root, monkeypatch, capsys):
+    p = write_script(root)
+    monkeypatch.setattr(asm, "_run_cmd", lambda *a, **k: pytest.fail("ffmpeg prohibido en --dry-run"))
+    monkeypatch.setattr(asm, "_tts_synthesize", lambda *a, **k: pytest.fail("red prohibida en --dry-run"))
+    assert asm.run(args_for(p, ["--export-timing-only", "--dry-run"]), root=root,
+                   now_fn=lambda: T0) == 0
+    out = capsys.readouterr().out
+    assert "[dry-run] assets_mode=timing_only" in out
+    assert f"[dry-run] manifiesto: runs/{RUN_ID}/timing_manifest.json" in out
+    assert not (root / "runs").exists()
+
+
+def test_export_timing_only_usa_whisper_si_no_hay_wordboundary(root, monkeypatch):
+    import json
+    p = write_script(root)
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd())
+    monkeypatch.setattr(asm, "_tts_synthesize", fake_tts())
+    monkeypatch.setattr(asm, "_whisper_words", lambda *a, **k: list(FAKE_WORDS))
+
+    assert asm.run(args_for(p, ["--export-timing-only"]), root=root, now_fn=lambda: T0) == 0
+    manifest = json.loads((root / "runs" / RUN_ID / "timing_manifest.json").read_text(encoding="utf-8"))
+    # las palabras de whisper (globales 0-1.9s) se reparten en la primera escena (0-2s)
+    assert [w["word"] for w in manifest["scenes"][0]["word_timings"]] == ["Si", "fueras", "un", "ajolote", "tendrías"]
+    assert manifest["scenes"][1]["word_timings"] == []
+    assert manifest["scenes"][2]["word_timings"] == []
+
+
+# --- acabado de audio: --bgm -------------------------------------------------------------------
+def test_bgm_mezcla_en_loop_con_volume_fade_y_loudnorm(root, monkeypatch):
+    import json
+    p = write_script(root)
+    bgm = root / "musica.mp3"
+    bgm.write_bytes(b"MP3")
+    calls = []
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd(calls=calls))
+    monkeypatch.setattr(asm, "_tts_synthesize", fake_tts_boundary())
+    monkeypatch.setattr(asm, "_whisper_words", lambda *a, **k: pytest.fail("whisper no debe llamarse"))
+
+    assert asm.run(args_for(p, ["--placeholder-visuals", "--bgm", str(bgm)]), root=root,
+                   now_fn=lambda: T0) == 0
+
+    mixes = [c[0] for c in calls
+             if c[0][0] == "ffmpeg" and "-filter_complex" in c[0] and "amix" in " ".join(c[0])]
+    assert len(mixes) == 1
+    cmd = mixes[0]
+    assert "-stream_loop" in cmd and cmd[cmd.index("-stream_loop") + 1] == "-1"
+    assert str(bgm.resolve()) in cmd
+    fc = cmd[cmd.index("-filter_complex") + 1]
+    assert "volume=-24.0dB" in fc
+    assert "afade=t=out:st=5.000:d=1.000" in fc          # total 6.0s del maestro - 1.0s de fade
+    assert "amix=inputs=2:duration=first" in fc
+    assert "loudnorm=I=-14" in fc
+
+    summary = json.loads((root / "runs" / RUN_ID / "render_summary.json").read_text(encoding="utf-8"))
+    assert summary["bgm"] == str(bgm.resolve())
+    assert summary["bgm_volume_db"] == pytest.approx(-24.0)
+    assert (root / "runs" / RUN_ID / "output" / "master.wav").is_file()
+
+
+def test_bgm_volume_db_personalizado_y_sin_bgm_solo_loudnorm(root, monkeypatch, capsys):
+    p = write_script(root)
+    bgm = root / "musica.wav"
+    bgm.write_bytes(b"RIFF")
+    calls = []
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd(calls=calls))
+    monkeypatch.setattr(asm, "_tts_synthesize", fake_tts_boundary())
+    monkeypatch.setattr(asm, "_whisper_words", lambda *a, **k: pytest.fail("whisper no debe llamarse"))
+
+    assert asm.run(args_for(p, ["--export-timing-only", "--bgm", str(bgm),
+                                "--bgm-volume-db", "-18"]), root=root, now_fn=lambda: T0) == 0
+    mixes = [c[0] for c in calls if "-filter_complex" in c[0]]
+    assert len(mixes) == 1
+    assert "volume=-18.0dB" in mixes[0][mixes[0].index("-filter_complex") + 1]
+
+    calls.clear()
+    assert asm.run(args_for(p, ["--export-timing-only"]), root=root, now_fn=lambda: T0) == 0
+    plain = [c[0] for c in calls if "master_norm.wav" in " ".join(c[0])]
+    assert len(plain) == 1
+    assert "-filter_complex" not in plain[0]
+    assert plain[0][plain[0].index("-af") + 1] == asm.LOUDNORM
+
+
+def test_bgm_inexistente_exit2(root, capsys):
+    p = write_script(root)
+    assert asm.run(args_for(p, ["--placeholder-visuals", "--bgm", str(root / "no_existe.mp3")]),
+                   root=root, now_fn=lambda: T0) == 2
+    assert "--bgm no existe" in capsys.readouterr().err
+
+
+def test_bgm_volume_positivo_exit2(root, capsys):
+    p = write_script(root)
+    bgm = root / "musica.mp3"
+    bgm.write_bytes(b"MP3")
+    assert asm.run(args_for(p, ["--placeholder-visuals", "--bgm", str(bgm),
+                                "--bgm-volume-db", "3"]), root=root, now_fn=lambda: T0) == 2
+    assert "--bgm-volume-db debe ser <= 0" in capsys.readouterr().err
