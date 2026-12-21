@@ -36,6 +36,22 @@ def normalize_nous_base_url(raw: str) -> str:
     return url + "/chat/completions"
 
 
+def resolve_provider_name(env: dict | None = None, provider: str = "auto") -> str:
+    """Nombre del proveedor ('openrouter'|'nous') segun env + flag, SIN exigir que la clave exista.
+
+    Util para estimar costes antes de resolver credenciales (p. ej. en --dry-run).
+    """
+    env = os.environ if env is None else env
+    provider = (provider or "auto").strip().lower()
+    if provider in ("openrouter", "nous"):
+        return provider
+    if (env.get("OPENROUTER_API_KEY") or "").strip():
+        return "openrouter"
+    if (env.get("NOUS_API_KEY") or "").strip() and (env.get("LLM_BASE_URL") or "").strip():
+        return "nous"
+    return "openrouter"
+
+
 def resolve_provider(env: dict | None = None, provider: str = "auto") -> dict:
     """Resuelve el par (base_url, api_key) segun el proveedor, sin cruzar claves.
 

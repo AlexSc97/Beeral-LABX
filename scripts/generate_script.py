@@ -30,7 +30,7 @@ from jsonschema import Draft202012Validator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import schema_utils  # noqa: E402
-from llm_client import ConfigError, call_llm, resolve_provider  # noqa: E402
+from llm_client import ConfigError, call_llm, resolve_provider, resolve_provider_name  # noqa: E402
 from deconstruct import (  # noqa: E402
     collect_generated_texts,
     compute_max_verbatim_words,
@@ -45,18 +45,32 @@ SOURCE = "script-architect/1.0"
 MAX_VERBATIM = 15
 TIMELINE_TOL = 1e-6
 
-# USD por 1M tokens (input, output). Precios reales de OpenRouter.
-MODEL_PRICES = {
-    "deepseek/deepseek-v4-pro-0813": (0.66, 1.98),
-    "deepseek/deepseek-v4.1-flash-1214": (0.13, 0.62),
-    "google/gemini-3.7-flash": (0.75, 3.75),
-    "anthropic/claude-haiku-5.5": (0.10, 0.50),
-    "anthropic/claude-sonnet-5.5": (2.00, 10.00),
+# USD por 1M tokens (input, output), por proveedor. Precios reales de lista.
+# Nous: tomados de /v1/models (pricing.prompt / pricing.completion).
+MODEL_PRICES_BY_PROVIDER = {
+    "openrouter": {
+        "deepseek/deepseek-v4-pro-0813": (0.66, 1.98),
+        "deepseek/deepseek-v4.1-flash-1214": (0.13, 0.62),
+        "google/gemini-3.7-flash": (0.75, 3.75),
+        "anthropic/claude-haiku-5.5": (0.10, 0.50),
+        "anthropic/claude-sonnet-5.5": (2.00, 10.00),
+    },
+    "nous": {
+        "deepseek/deepseek-v4-pro-0813": (0.66, 1.98),
+        "deepseek/deepseek-v4.1-flash-1214": (0.1272, 0.6156),
+        "google/gemini-3.7-flash": (0.75, 3.75),
+        "anthropic/claude-haiku-5.5": (0.10, 0.50),
+        "anthropic/claude-sonnet-5.5": (2.00, 10.00),
+    },
 }
 
+
+def get_model_prices(provider: str = "openrouter") -> dict:
+    return MODEL_PRICES_BY_PROVIDER.get(provider, MODEL_PRICES_BY_PROVIDER["openrouter"])
+
 # Estimados de tokens para el control de presupuesto previo a las llamadas.
-WRITER_OUTPUT_TOKENS_EST = 900     # storyboard JSON del guionista
-AUDITOR_OUTPUT_TOKENS_EST = 400    # adversarial_audit JSON del auditor
+WRITER_OUTPUT_TOKENS_EST = 2500    # storyboard JSON del guionista (incluye razonamiento)
+AUDITOR_OUTPUT_TOKENS_EST = 1100   # adversarial_audit JSON del auditor
 AUDITOR_INPUT_DRAFT_EST = 900      # ~ tamanio del borrador que se reenvia al auditor
 
 # Fallbacks seguros si una physical_metric viene null en todas las referencias.
@@ -76,7 +90,11 @@ WRITER_SYSTEM_PROMPT = (
     "camera_or_transition.\n"
     "La linea de tiempo debe ser continua desde 0.0 (start de una escena = end de la anterior) "
     "y duration_sec = end_sec - start_sec. Respeta target_constraints y el angle_original indicado. "
-    "No copies frases literales largas de las referencias."
+    "No copies frases literales largas de las referencias.\n"
+    "Concision: visual_prompt, audio_sfx y camera_or_transition deben ser breves (<=20 palabras cada uno). "
+    "El numero de escenas debe quedar dentro del rango target_scenes indicado en el prompt del usuario. "
+    "Los primeros 3 segundos deben ajustarse a target_wpm_first_3s con un margen de ±15% "
+    "(para 220 WPM, unas 9-12 palabras en los primeros 3 segundos)."
 )
 
 AUDITOR_SYSTEM_PROMPT = (
@@ -102,18 +120,20 @@ def utc_iso(dt: datetime) -> str:
 
 
 # ----------------------------------------------------------------------------- modelos / presupuesto
-def validate_models(writer_model: str, auditor_model: str) -> None:
+def validate_models(writer_model: str, auditor_model: str, provider: str = "openrouter") -> None:
+    prices = get_model_prices(provider)
     for m in (writer_model, auditor_model):
-        if m not in MODEL_PRICES:
-            raise ConfigError(f"modelo {m!r} no registrado en MODEL_PRICES: no se puede estimar el costo")
+        if m not in prices:
+            raise ConfigError(f"modelo {m!r} no registrado en MODEL_PRICES_BY_PROVIDER[{provider!r}]: no se puede estimar el costo")
     if writer_model == auditor_model:
         raise ConfigError("el auditor debe ser distinto del guionista (anti-eco)")
 
 
-def estimate_usd(model: str, tokens_in: int, tokens_out: int) -> float:
-    if model not in MODEL_PRICES:
-        raise ConfigError(f"modelo {model!r} no registrado en MODEL_PRICES")
-    pin, pout = MODEL_PRICES[model]
+def estimate_usd(model: str, tokens_in: int, tokens_out: int, provider: str = "openrouter") -> float:
+    prices = get_model_prices(provider)
+    if model not in prices:
+        raise ConfigError(f"modelo {model!r} no registrado en MODEL_PRICES_BY_PROVIDER[{provider!r}]")
+    pin, pout = prices[model]
     return (tokens_in * pin + tokens_out * pout) / 1_000_000.0
 
 
@@ -193,7 +213,7 @@ def build_target_constraints(pattern_cards: list[dict], target_duration: float) 
 
 
 # ----------------------------------------------------------------------------- prompts
-def build_writer_user_prompt(args, pattern_cards: list[dict], target_constraints: dict) -> str:
+def build_writer_user_prompt(args, pattern_cards: list[dict], target_constraints: dict, target_scenes: int) -> str:
     refs = [{
         "video_id": pc["video_id"],
         "platform": pc["platform"],
@@ -207,6 +227,7 @@ def build_writer_user_prompt(args, pattern_cards: list[dict], target_constraints
         f"platform: {args.platform}\n"
         f"angle_original: {args.angle}\n"
         f"target_constraints: {json.dumps(target_constraints, ensure_ascii=False)}\n"
+        f"target_scenes: {target_scenes} (rango sugerido {max(3, target_scenes - 2)}..{target_scenes + 2})\n"
         f"reference_pattern_cards: {json.dumps(refs, ensure_ascii=False)}\n"
         "Devuelve JSON estricto con hook_variant, hypothesis_tested y scenes."
     )
@@ -431,7 +452,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         raise ConfigError(f"--target-duration debe ser > 0 (es {args.target_duration})")
     cfg = load_config(Path(args.config))
     max_usd = resolve_max_usd(args.max_usd, cfg, env.get("MAX_DAILY_USD"))
-    validate_models(args.writer_model, args.auditor_model)
+    provider_name = resolve_provider_name(env, args.provider)
+    validate_models(args.writer_model, args.auditor_model, provider_name)
 
     pattern_cards = load_pattern_cards(args.pattern_cards)
     if not pattern_cards:
@@ -439,20 +461,22 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         return 2
 
     target_constraints = build_target_constraints(pattern_cards, args.target_duration)
-    writer_user = build_writer_user_prompt(args, pattern_cards, target_constraints)
+    target_scenes = max(3, round(args.target_duration / target_constraints["max_avg_shot_sec"]))
+    writer_user = build_writer_user_prompt(args, pattern_cards, target_constraints, target_scenes)
     writer_est = estimate_usd(args.writer_model,
                               estimate_tokens(WRITER_SYSTEM_PROMPT) + estimate_tokens(writer_user),
-                              WRITER_OUTPUT_TOKENS_EST)
+                              WRITER_OUTPUT_TOKENS_EST, provider=provider_name)
     auditor_est_pre = estimate_usd(args.auditor_model,
                                    estimate_tokens(AUDITOR_SYSTEM_PROMPT) + AUDITOR_INPUT_DRAFT_EST,
-                                   AUDITOR_OUTPUT_TOKENS_EST)
+                                   AUDITOR_OUTPUT_TOKENS_EST, provider=provider_name)
     combined_est = writer_est + auditor_est_pre
 
     if args.dry_run:
         print(f"[dry-run] topic={args.topic!r} niche={args.niche} platform={args.platform}")
         print(f"[dry-run] pattern_cards={len(pattern_cards)} referencias")
-        print(f"[dry-run] writer={args.writer_model} auditor={args.auditor_model}")
+        print(f"[dry-run] writer={args.writer_model} auditor={args.auditor_model} provider={provider_name}")
         print(f"[dry-run] target_constraints={json.dumps(target_constraints, ensure_ascii=False)}")
+        print(f"[dry-run] target_scenes={target_scenes} (rango {max(3, target_scenes - 2)}..{target_scenes + 2})")
         print(f"[dry-run] max_usd={max_usd} combinado_estimado={combined_est:.6f} USD")
         over = combined_est > max_usd
         print(f"[dry-run] dentro_de_presupuesto={'no (pasaria en corrida real)' if over else 'si'}")
@@ -496,13 +520,13 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     if writer_actual_usd is None:
         w_in = w_tokens_in if w_tokens_in is not None else (estimate_tokens(WRITER_SYSTEM_PROMPT) + estimate_tokens(writer_user))
         w_out = w_tokens_out if w_tokens_out is not None else WRITER_OUTPUT_TOKENS_EST
-        writer_actual_usd = estimate_usd(args.writer_model, w_in, w_out)
+        writer_actual_usd = estimate_usd(args.writer_model, w_in, w_out, provider=provider_name)
 
     draft = {"hook_variant": hook_variant, "hypothesis_tested": hypothesis_tested, "scenes": scenes}
     auditor_user = build_auditor_user_prompt(draft, computed_metrics, target_constraints)
 
     a_in_est = estimate_tokens(AUDITOR_SYSTEM_PROMPT) + estimate_tokens(auditor_user)
-    auditor_est = estimate_usd(args.auditor_model, a_in_est, AUDITOR_OUTPUT_TOKENS_EST)
+    auditor_est = estimate_usd(args.auditor_model, a_in_est, AUDITOR_OUTPUT_TOKENS_EST, provider=provider_name)
     if auditor_est > (max_usd - writer_actual_usd):
         print(f"ERROR: presupuesto remanente insuficiente para el auditor "
               f"(auditor_est={auditor_est:.6f}, remanente={max_usd - writer_actual_usd:.6f})", file=sys.stderr)
@@ -518,7 +542,7 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     if auditor_actual_usd is None:
         a_in = a_tokens_in if a_tokens_in is not None else a_in_est
         a_out = a_tokens_out if a_tokens_out is not None else AUDITOR_OUTPUT_TOKENS_EST
-        auditor_actual_usd = estimate_usd(args.auditor_model, a_in, a_out)
+        auditor_actual_usd = estimate_usd(args.auditor_model, a_in, a_out, provider=provider_name)
 
     started = now_fn()
     run_id = "script_" + started.strftime("%Y%m%dT%H%M%SZ")
@@ -558,20 +582,34 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     (scripts_dir / f"{script_id}.md").write_text(render_markdown(final) + "\n", encoding="utf-8")
 
     total_actual_usd = writer_actual_usd + auditor_actual_usd
+
+    # Estimados post-hoc con tokens reales (a precio de lista del proveedor).
+    w_in_actual = w_tokens_in if w_tokens_in is not None else (estimate_tokens(WRITER_SYSTEM_PROMPT) + estimate_tokens(writer_user))
+    w_out_actual = w_tokens_out if w_tokens_out is not None else WRITER_OUTPUT_TOKENS_EST
+    writer_estimated_usd = estimate_usd(args.writer_model, w_in_actual, w_out_actual, provider=provider_name)
+    a_in_actual = a_tokens_in if a_tokens_in is not None else a_in_est
+    a_out_actual = a_tokens_out if a_tokens_out is not None else AUDITOR_OUTPUT_TOKENS_EST
+    auditor_estimated_usd = estimate_usd(args.auditor_model, a_in_actual, a_out_actual, provider=provider_name)
+
     summary = {
         "run_id": run_id,
         "script_id": script_id,
         "writer_model": args.writer_model,
         "auditor_model": args.auditor_model,
+        "provider": provider_name,
+        "pre_run_estimated_usd": combined_est,
         "writer": {
             "tokens_in": w_tokens_in, "tokens_out": w_tokens_out,
-            "estimated_usd": writer_est, "actual_usd": writer_actual_usd,
+            "estimated_usd": writer_estimated_usd, "actual_usd": writer_actual_usd,
         },
         "auditor": {
             "tokens_in": a_tokens_in, "tokens_out": a_tokens_out,
-            "estimated_usd": auditor_est, "actual_usd": auditor_actual_usd,
+            "estimated_usd": auditor_estimated_usd, "actual_usd": auditor_actual_usd,
         },
-        "total": {"estimated_usd": combined_est, "actual_usd": total_actual_usd},
+        "total": {
+            "estimated_usd": writer_estimated_usd + auditor_estimated_usd,
+            "actual_usd": total_actual_usd,
+        },
         "verdict": audit.get("verdict"),
         "status": "ok",
     }

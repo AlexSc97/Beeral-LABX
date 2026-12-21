@@ -214,6 +214,11 @@ def test_corrida_completa_valida(tmp_path, monkeypatch):
     assert summary["writer"]["estimated_usd"] > 0
     assert summary["auditor"]["estimated_usd"] > 0
     assert summary["total"]["estimated_usd"] > 0
+    # los numeros cuadran exacto: total.estimated_usd = writer + auditor
+    assert summary["total"]["estimated_usd"] == pytest.approx(
+        summary["writer"]["estimated_usd"] + summary["auditor"]["estimated_usd"])
+    assert summary["pre_run_estimated_usd"] > 0
+    assert summary["provider"] == "openrouter"
 
 
 # --- parches de auditoria del bloque 4 ---------------------------------------------------------

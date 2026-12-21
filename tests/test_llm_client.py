@@ -56,6 +56,25 @@ def test_provider_invalido_configerror():
         lc.resolve_provider({"OPENROUTER_API_KEY": "k"}, "otro-proveedor")
 
 
+# --- resolve_provider_name (estimacion sin exigir claves) -------------------------------------
+def test_provider_name_explicito():
+    assert lc.resolve_provider_name({}, "openrouter") == "openrouter"
+    assert lc.resolve_provider_name({}, "nous") == "nous"
+
+
+def test_provider_name_auto_openrouter():
+    assert lc.resolve_provider_name({"OPENROUTER_API_KEY": "k"}, "auto") == "openrouter"
+
+
+def test_provider_name_auto_nous():
+    assert lc.resolve_provider_name(
+        {"NOUS_API_KEY": "k", "LLM_BASE_URL": NOUS_ROOT}, "auto") == "nous"
+
+
+def test_provider_name_auto_sin_credenciales_default_openrouter():
+    assert lc.resolve_provider_name({}, "auto") == "openrouter"
+
+
 # --- normalize_nous_base_url ------------------------------------------------------------------
 def test_normaliza_raiz_a_chat_completions():
     assert lc.normalize_nous_base_url(NOUS_ROOT) == NOUS_URL
