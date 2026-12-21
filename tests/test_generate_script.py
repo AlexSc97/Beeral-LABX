@@ -314,16 +314,16 @@ def make_fake_openrouter_capturing(w_data=None, a_data=None, with_usage=True):
 @pytest.mark.parametrize("effort,expected_tokens", [
     ("none", 2500),
     ("low", 4500),
-    ("medium", 7000),
     ("high", 10000),
 ])
 def test_multiplicador_tokens_salida_por_effort(effort, expected_tokens):
     assert gs.writer_output_tokens_est(effort) == expected_tokens
 
 
-def test_multiplicador_rechaza_effort_invalido():
+@pytest.mark.parametrize("effort", ["ultra", "medium"])
+def test_multiplicador_rechaza_effort_invalido(effort):
     with pytest.raises(ValueError):
-        gs.writer_output_tokens_est("ultra")
+        gs.writer_output_tokens_est(effort)
 
 
 def test_flag_reasoning_effort_default_low_y_opciones(tmp_path):
@@ -338,6 +338,9 @@ def test_flag_reasoning_effort_default_low_y_opciones(tmp_path):
     with pytest.raises(SystemExit):
         gs.parse_args(["--pattern-cards", pc, "--topic", "t", "--niche", "n",
                        "--angle", "a", "--reasoning-effort", "ultra"])
+    with pytest.raises(SystemExit):
+        gs.parse_args(["--pattern-cards", pc, "--topic", "t", "--niche", "n",
+                       "--angle", "a", "--reasoning-effort", "medium"])
 
 
 def test_payload_writer_reasoning_y_auditor_sin(tmp_path, monkeypatch):

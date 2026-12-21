@@ -78,7 +78,6 @@ AUDITOR_INPUT_DRAFT_EST = 900      # ~ tamanio del borrador que se reenvia al au
 REASONING_EFFORT_MULTIPLIERS = {
     "none": 1.0,
     "low": 1.8,
-    "medium": 2.8,
     "high": 4.0,
 }
 
@@ -118,6 +117,8 @@ WRITER_SYSTEM_PROMPT = (
     "(para 220 WPM, unas 9-12 palabras en los primeros 3 segundos). "
     "Prohibido tono de documental escolar, nostalgia repetitiva o moralejas genéricas al final; "
     "cada bloque debe escalar el conflicto principal sin retroceder.\n"
+    "Varía la duración de las escenas según la tensión (cortes rápidos de 1.5–2.0s en acción/amenazas "
+    "y 3.0–4.0s en revelaciones o remates); evita clavar todas las escenas en la misma duración exacta.\n"
 )
 
 AUDITOR_SYSTEM_PROMPT = (
@@ -691,7 +692,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--config", default=str(PROJECT_ROOT / "config" / "scoring.yaml"), help="ruta a scoring.yaml")
     p.add_argument("--ref-transcripts", nargs="*", default=None, help="transcripciones de referencia extra (extract_report.json o texto)")
     p.add_argument("--provider", default="auto", choices=["auto", "openrouter", "nous"], help="proveedor LLM (auto: OpenRouter si hay OPENROUTER_API_KEY, si no Nous)")
-    p.add_argument("--reasoning-effort", choices=["none", "low", "medium", "high"], default="low",
+    p.add_argument("--reasoning-effort", choices=["none", "low", "high"], default="low",
                    help="esfuerzo de razonamiento del guionista (modelos razonadores); default low")
     p.add_argument("--dry-run", action="store_true", help="valida insumos y presupuesto sin llamar al LLM")
     return p.parse_args(argv)
