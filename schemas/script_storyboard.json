@@ -1,0 +1,259 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local/schemas/script_storyboard.json",
+  "title": "script_storyboard",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "captured_at",
+    "source",
+    "script_id",
+    "platform",
+    "niche_tag",
+    "topic",
+    "angle_original",
+    "reference_pattern_cards",
+    "hook_variant",
+    "hypothesis_tested",
+    "target_constraints",
+    "scenes",
+    "full_voiceover_text",
+    "computed_metrics",
+    "adversarial_audit"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "captured_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$"
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1
+    },
+    "script_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "platform": {
+      "enum": [
+        "youtube",
+        "tiktok",
+        "instagram"
+      ]
+    },
+    "niche_tag": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]+$"
+    },
+    "topic": {
+      "type": "string",
+      "minLength": 1
+    },
+    "angle_original": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reference_pattern_cards": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "hook_variant": {
+      "type": "string",
+      "minLength": 1
+    },
+    "hypothesis_tested": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "label",
+        "text"
+      ],
+      "properties": {
+        "label": {
+          "const": "[HIPÓTESIS]"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600
+        }
+      }
+    },
+    "target_constraints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target_duration_sec",
+        "max_avg_shot_sec",
+        "target_wpm_first_3s",
+        "max_silence_ratio"
+      ],
+      "properties": {
+        "target_duration_sec": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_avg_shot_sec": {
+          "type": "number",
+          "minimum": 0
+        },
+        "target_wpm_first_3s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_silence_ratio": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "scenes": {
+      "type": "array",
+      "minItems": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "scene_index",
+          "start_sec",
+          "end_sec",
+          "duration_sec",
+          "voiceover_text",
+          "on_screen_text",
+          "visual_prompt",
+          "audio_sfx",
+          "camera_or_transition"
+        ],
+        "properties": {
+          "scene_index": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "start_sec": {
+            "type": "number",
+            "minimum": 0
+          },
+          "end_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "duration_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "voiceover_text": {
+            "type": "string"
+          },
+          "on_screen_text": {
+            "type": "string"
+          },
+          "visual_prompt": {
+            "type": "string",
+            "minLength": 1
+          },
+          "audio_sfx": {
+            "type": "string"
+          },
+          "camera_or_transition": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "full_voiceover_text": {
+      "type": "string",
+      "minLength": 1
+    },
+    "computed_metrics": {
+      "description": "Calculado SIEMPRE en Python, nunca por el LLM.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total_duration_sec",
+        "scene_count",
+        "avg_shot_sec",
+        "estimated_wpm_first_3s",
+        "max_verbatim_words_vs_refs"
+      ],
+      "properties": {
+        "total_duration_sec": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "scene_count": {
+          "type": "integer",
+          "minimum": 3
+        },
+        "avg_shot_sec": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "estimated_wpm_first_3s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "max_verbatim_words_vs_refs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 15
+        }
+      }
+    },
+    "adversarial_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "auditor_model",
+        "verdict",
+        "predicted_swipe_risk_sec",
+        "retention_score_1_to_10",
+        "fatal_flaws",
+        "concrete_fixes"
+      ],
+      "properties": {
+        "auditor_model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "verdict": {
+          "enum": [
+            "aprobado",
+            "revisar",
+            "rechazado"
+          ]
+        },
+        "predicted_swipe_risk_sec": {
+          "type": "number",
+          "minimum": 0
+        },
+        "retention_score_1_to_10": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "fatal_flaws": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "concrete_fixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

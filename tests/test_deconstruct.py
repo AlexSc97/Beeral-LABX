@@ -240,10 +240,7 @@ def test_detect_scene_cuts_off_by_one(monkeypatch):
 
     class TC:
         def __init__(self, t):
-            self._t = t
-
-        def get_seconds(self):
-            return self._t
+            self.seconds = t
 
     class FakeSM:
         def add_detector(self, d):

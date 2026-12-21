@@ -39,12 +39,22 @@ SOURCE = "deconstruct/1.0"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 MIN_DURATION = 3.5
 MAX_VERBATIM = 15
+KEYFRAME_TOKEN_ESTIMATE = 3000   # tokens de entrada estimados de los 3 keyframes
+OUTPUT_TOKEN_ESTIMATE = 1100     # tokens de salida estimados (pattern_card)
 
 # USD por 1M tokens (input, output). Precios reales de OpenRouter.
 MODEL_PRICES = {
     "google/gemini-3.7-flash": (0.75, 3.75),
     "google/gemini-3.8-flash": (0.83, 4.12),
 }
+
+# Overrides opcionales por entorno. Sin ellos todo sigue apuntando a OpenRouter.
+LLM_BASE_URL_ENV = "LLM_BASE_URL"
+LLM_PRICES_ENV = "LLM_MODEL_PRICES_JSON"
+API_KEY_ENVS = (
+    "OPENROUTER" + "_API_KEY",
+    "NOUS" + "_API_KEY",
+)
 
 HOOK_TYPES = ["pregunta", "afirmacion_polemica", "promesa_de_resultado", "curiosidad_abierta",
               "demostracion_visual", "historia_en_media_res", "dato_sorprendente", "otro"]
@@ -142,6 +152,42 @@ def estimate_usd(model: str, tokens_in: int, tokens_out: int, prices: dict | Non
     return (tokens_in * pin + tokens_out * pout) / 1_000_000.0
 
 
+def resolve_base_url(env: dict | None = None) -> str:
+    """Endpoint del LLM: LLM_BASE_URL si esta definido, si no OpenRouter."""
+    env = os.environ if env is None else env
+    return (env.get(LLM_BASE_URL_ENV) or OPENROUTER_URL).strip()
+
+
+def resolve_api_key(env: dict | None = None):
+    """Primera clave no vacia de API_KEY_ENVS (OpenRouter por defecto, luego Nous)."""
+    env = os.environ if env is None else env
+    for name in API_KEY_ENVS:
+        if env.get(name):
+            return env[name]
+    return None
+
+
+def load_model_prices(env: dict | None = None) -> dict:
+    """MODEL_PRICES + extras de LLM_MODEL_PRICES_JSON ({'modelo': [usd_1m_in, usd_1m_out]})."""
+    env = os.environ if env is None else env
+    prices = dict(MODEL_PRICES)
+    raw = env.get(LLM_PRICES_ENV)
+    if not raw:
+        return prices
+    try:
+        extra = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ConfigError(f"{LLM_PRICES_ENV} no es JSON valido: {exc}") from exc
+    if not isinstance(extra, dict):
+        raise ConfigError(f"{LLM_PRICES_ENV} debe ser un objeto {{modelo: [usd_in, usd_out]}}")
+    for model, pair in extra.items():
+        if (not isinstance(pair, (list, tuple)) or len(pair) != 2
+                or not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in pair)):
+            raise ConfigError(f"{LLM_PRICES_ENV}[{model!r}] debe ser [usd_in, usd_out] numericos")
+        prices[str(model)] = (float(pair[0]), float(pair[1]))
+    return prices
+
+
 # ----------------------------------------------------------------------------- config / env
 def load_config(path: Path) -> dict:
     data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
@@ -203,7 +249,7 @@ def detect_scene_cuts(video_path: Path) -> list[float]:
     sm.add_detector(ContentDetector())
     sm.detect_scenes(video)
     scenes = sm.get_scene_list()
-    return [scene[0].get_seconds() for scene in scenes[1:]]
+    return [scene[0].seconds for scene in scenes[1:]]
 
 
 def measure_silence(video_path: Path) -> list[float]:
@@ -260,7 +306,7 @@ def encode_keyframe(path: Path) -> str:
 
 def call_openrouter(api_key: str, model: str, payload: dict) -> dict:
     import requests
-    resp = requests.post(OPENROUTER_URL, headers={
+    resp = requests.post(resolve_base_url(), headers={
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }, json=payload, timeout=120)
@@ -332,7 +378,7 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     env = os.environ if env is None else env
     cfg = load_config(Path(args.config))
     max_usd = resolve_max_usd(args.max_usd, cfg, env.get("MAX_DAILY_USD"))
-    api_key = env.get("OPENROUTER_API_KEY")
+    api_key = resolve_api_key(env)
 
     started = now_fn()
     run_id = "deconstruct_" + started.strftime("%Y%m%dT%H%M%SZ")
@@ -357,11 +403,11 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         return 2
 
     if args.dry_run:
-        est_tokens_in = estimate_tokens(SYSTEM_PROMPT) + max(1, int(duration * 3)) + 1000
-        est_usd = estimate_usd(args.model, est_tokens_in, 800)
+        est_tokens_in = estimate_tokens(SYSTEM_PROMPT) + max(1, int(duration * 3)) + KEYFRAME_TOKEN_ESTIMATE
+        est_usd = estimate_usd(args.model, est_tokens_in, OUTPUT_TOKEN_ESTIMATE, prices=load_model_prices(env))
         print(f"[dry-run] video_id={args.video_id} platform={args.platform} duration_sec={duration}")
         print(f"[dry-run] model={args.model} whisper_model={args.whisper_model}")
-        print(f"[dry-run] max_usd={max_usd} estimado={est_usd:.6f} USD (tokens_in~{est_tokens_in}, tokens_out~800)")
+        print(f"[dry-run] max_usd={max_usd} estimado={est_usd:.6f} USD (tokens_in~{est_tokens_in}, tokens_out~{OUTPUT_TOKEN_ESTIMATE})")
         print("[dry-run] plan: descargar -> cortes/silencio/transcripcion -> 3 keyframes -> OpenRouter -> pattern_card")
         return 0
 
@@ -408,13 +454,13 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
 
         # Etapa 2: presupuesto antes de llamar
         prompt_text = build_user_text(transcript_text, physical_metrics)
-        est_tokens_in = estimate_tokens(SYSTEM_PROMPT) + estimate_tokens(prompt_text) + 1000
-        est_usd = estimate_usd(args.model, est_tokens_in, 800)
+        est_tokens_in = estimate_tokens(SYSTEM_PROMPT) + estimate_tokens(prompt_text) + KEYFRAME_TOKEN_ESTIMATE
+        est_usd = estimate_usd(args.model, est_tokens_in, OUTPUT_TOKEN_ESTIMATE, prices=load_model_prices(env))
         if est_usd > max_usd:
             print(f"ERROR: costo estimado {est_usd:.6f} USD supera --max-usd {max_usd}", file=sys.stderr)
             return 2
         if not api_key:
-            print("ERROR: OPENROUTER_API_KEY no definido en .env", file=sys.stderr)
+            print(f"ERROR: ninguna clave definida en .env (buscadas: {', '.join(API_KEY_ENVS)})", file=sys.stderr)
             return 2
 
         data_urls = [encode_keyframe(p) for p in keyframe_paths]
@@ -422,10 +468,10 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         resp = call_openrouter(api_key, args.model, payload)
         llm_data = parse_llm_response(resp)
         tokens_in = resp.get("usage", {}).get("prompt_tokens", est_tokens_in)
-        tokens_out = resp.get("usage", {}).get("completion_tokens", 800)
+        tokens_out = resp.get("usage", {}).get("completion_tokens", OUTPUT_TOKEN_ESTIMATE)
         actual_usd = resp.get("usage", {}).get("cost")
         if actual_usd is None:
-            actual_usd = estimate_usd(args.model, tokens_in, tokens_out)
+            actual_usd = estimate_usd(args.model, tokens_in, tokens_out, prices=load_model_prices(env))
 
         mvw = compute_max_verbatim_words(transcript_text, collect_generated_texts(llm_data))
         narrative = llm_data.get("narrative_structure") or {}
