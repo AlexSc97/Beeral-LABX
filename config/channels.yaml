@@ -8,6 +8,26 @@
 schema_version: "1.0"
 channels:
   - platform: youtube
+    handle_or_url: "@CulturaPeluda"
+    niche_tag: mascotas_reflexion
+    active: true
+    notes: "Semilla real: reflexiones con mascotas."
+  - platform: youtube
+    handle_or_url: "@AIPetsStories888"
+    niche_tag: mascotas_reflexion
+    active: true
+    notes: "Semilla real: historias de mascotas (AI)."
+  - platform: youtube
+    handle_or_url: "@TheBioloco"
+    niche_tag: si_fueras_animal
+    active: true
+    notes: "Semilla real: divulgacion animal."
+  - platform: youtube
+    handle_or_url: "@SiFuerasAnimal"
+    niche_tag: si_fueras_animal
+    active: true
+    notes: "Semilla real: formato 'si fueras un animal'."
+  - platform: youtube
     handle_or_url: "@ejemplo_canal_uno"   # DUMMY: reemplazar
     niche_tag: nicho_ejemplo_a
     active: false
