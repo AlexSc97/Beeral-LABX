@@ -31,12 +31,12 @@ from jsonschema import Draft202012Validator
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import db  # noqa: E402
 import schema_utils  # noqa: E402
+from llm_client import ConfigError, call_llm, resolve_provider  # noqa: E402
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = PROJECT_ROOT / "schemas" / "pattern_card.json"
 SCHEMA_VERSION = "1.0"
 SOURCE = "deconstruct/1.0"
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 MIN_DURATION = 3.5
 MAX_VERBATIM = 15
 KEYFRAME_TOKEN_ESTIMATE = 3000   # tokens de entrada estimados de los 3 keyframes
@@ -48,13 +48,8 @@ MODEL_PRICES = {
     "google/gemini-3.8-flash": (0.83, 4.12),
 }
 
-# Overrides opcionales por entorno. Sin ellos todo sigue apuntando a OpenRouter.
-LLM_BASE_URL_ENV = "LLM_BASE_URL"
+# Override opcional de precios por entorno.
 LLM_PRICES_ENV = "LLM_MODEL_PRICES_JSON"
-API_KEY_ENVS = (
-    "OPENROUTER" + "_API_KEY",
-    "NOUS" + "_API_KEY",
-)
 
 HOOK_TYPES = ["pregunta", "afirmacion_polemica", "promesa_de_resultado", "curiosidad_abierta",
               "demostracion_visual", "historia_en_media_res", "dato_sorprendente", "otro"]
@@ -72,10 +67,6 @@ SYSTEM_PROMPT = (
     "y retention_hypothesis con label exactamente \"[HIPÓTESIS]\" y text (<=600 caracteres).\n"
     "No inventes contenido que no este en los frames o en la transcripcion. No copies frases literales largas de la transcripcion."
 )
-
-
-class ConfigError(Exception):
-    """Configuracion invalida."""
 
 
 class SchemaValidationError(Exception):
@@ -150,21 +141,6 @@ def estimate_usd(model: str, tokens_in: int, tokens_out: int, prices: dict | Non
         raise ConfigError(f"modelo {model!r} no registrado en MODEL_PRICES: no se puede estimar el costo")
     pin, pout = prices[model]
     return (tokens_in * pin + tokens_out * pout) / 1_000_000.0
-
-
-def resolve_base_url(env: dict | None = None) -> str:
-    """Endpoint del LLM: LLM_BASE_URL si esta definido, si no OpenRouter."""
-    env = os.environ if env is None else env
-    return (env.get(LLM_BASE_URL_ENV) or OPENROUTER_URL).strip()
-
-
-def resolve_api_key(env: dict | None = None):
-    """Primera clave no vacia de API_KEY_ENVS (OpenRouter por defecto, luego Nous)."""
-    env = os.environ if env is None else env
-    for name in API_KEY_ENVS:
-        if env.get(name):
-            return env[name]
-    return None
 
 
 def load_model_prices(env: dict | None = None) -> dict:
@@ -304,16 +280,6 @@ def encode_keyframe(path: Path) -> str:
     return f"data:image/jpeg;base64,{data}"
 
 
-def call_openrouter(api_key: str, model: str, payload: dict) -> dict:
-    import requests
-    resp = requests.post(resolve_base_url(), headers={
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }, json=payload, timeout=120)
-    resp.raise_for_status()
-    return resp.json()
-
-
 # ----------------------------------------------------------------------------- validacion
 def load_validator() -> Draft202012Validator:
     schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
@@ -378,7 +344,6 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     env = os.environ if env is None else env
     cfg = load_config(Path(args.config))
     max_usd = resolve_max_usd(args.max_usd, cfg, env.get("MAX_DAILY_USD"))
-    api_key = resolve_api_key(env)
 
     started = now_fn()
     run_id = "deconstruct_" + started.strftime("%Y%m%dT%H%M%SZ")
@@ -459,13 +424,11 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         if est_usd > max_usd:
             print(f"ERROR: costo estimado {est_usd:.6f} USD supera --max-usd {max_usd}", file=sys.stderr)
             return 2
-        if not api_key:
-            print(f"ERROR: ninguna clave definida en .env (buscadas: {', '.join(API_KEY_ENVS)})", file=sys.stderr)
-            return 2
+        provider_cfg = resolve_provider(env, args.provider)
 
         data_urls = [encode_keyframe(p) for p in keyframe_paths]
         payload = build_payload(args.model, transcript_text, physical_metrics, data_urls)
-        resp = call_openrouter(api_key, args.model, payload)
+        resp = call_llm(provider_cfg, args.model, payload)
         llm_data = parse_llm_response(resp)
         tokens_in = resp.get("usage", {}).get("prompt_tokens", est_tokens_in)
         tokens_out = resp.get("usage", {}).get("completion_tokens", OUTPUT_TOKEN_ESTIMATE)
@@ -522,6 +485,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--model", default="google/gemini-3.7-flash", help="modelo OpenRouter")
     p.add_argument("--whisper-model", default="base", help="modelo faster-whisper")
     p.add_argument("--max-usd", type=float, default=None, help="tope de gasto (default: min(config, env))")
+    p.add_argument("--provider", default="auto", choices=["auto", "openrouter", "nous"], help="proveedor LLM (auto: OpenRouter si hay OPENROUTER_API_KEY, si no Nous)")
     p.add_argument("--extract-only", action="store_true", help="solo Etapa 1 + keyframes, sin LLM")
     p.add_argument("--dry-run", action="store_true", help="valida y muestra plan sin descargar ni llamar APIs")
     return p.parse_args(argv)

@@ -30,6 +30,7 @@ from jsonschema import Draft202012Validator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import schema_utils  # noqa: E402
+from llm_client import ConfigError, call_llm, resolve_provider  # noqa: E402
 from deconstruct import (  # noqa: E402
     collect_generated_texts,
     compute_max_verbatim_words,
@@ -41,7 +42,6 @@ SCRIPT_SCHEMA_PATH = PROJECT_ROOT / "schemas" / "script_storyboard.json"
 PATTERN_SCHEMA_PATH = PROJECT_ROOT / "schemas" / "pattern_card.json"
 SCHEMA_VERSION = "1.0"
 SOURCE = "script-architect/1.0"
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 MAX_VERBATIM = 15
 TIMELINE_TOL = 1e-6
 
@@ -53,8 +53,6 @@ MODEL_PRICES = {
     "anthropic/claude-haiku-5.5": (0.10, 0.50),
     "anthropic/claude-sonnet-5.5": (2.00, 10.00),
 }
-
-API_KEY_ENVS = ("OPENROUTER_API_KEY",)  # solo OpenRouter: nunca enviar otra clave a openrouter.ai
 
 # Estimados de tokens para el control de presupuesto previo a las llamadas.
 WRITER_OUTPUT_TOKENS_EST = 900     # storyboard JSON del guionista
@@ -89,10 +87,6 @@ AUDITOR_SYSTEM_PROMPT = (
     "predicted_swipe_risk_sec (numero >= 0), retention_score_1_to_10 (entero 1..10), "
     "fatal_flaws (array de strings) y concrete_fixes (array de strings)."
 )
-
-
-class ConfigError(Exception):
-    """Configuracion invalida (modelo no registrado, modelos iguales, presupuesto)."""
 
 
 class SchemaValidationError(Exception):
@@ -139,14 +133,6 @@ def resolve_max_usd(args_max_usd, cfg: dict, env_max_usd) -> float:
     if val <= 0:
         raise ConfigError(f"--max-usd debe ser > 0 (es {val})")
     return val
-
-
-def resolve_api_key(env: dict | None = None):
-    env = os.environ if env is None else env
-    for name in API_KEY_ENVS:
-        if env.get(name):
-            return env[name]
-    return None
 
 
 # ----------------------------------------------------------------------------- carga / validacion
@@ -338,16 +324,6 @@ def discover_extract_reports(root: Path, ref_video_ids) -> list[str]:
 
 
 # ----------------------------------------------------------------------------- LLM
-def call_openrouter(api_key: str, model: str, payload: dict) -> dict:
-    import requests
-    resp = requests.post(OPENROUTER_URL, headers={
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }, json=payload, timeout=120)
-    resp.raise_for_status()
-    return resp.json()
-
-
 def parse_llm_response(resp: dict) -> dict:
     content = resp["choices"][0]["message"]["content"]
     if isinstance(content, str):
@@ -359,7 +335,7 @@ def parse_llm_response(resp: dict) -> dict:
     return content
 
 
-def invoke_llm(api_key: str, model: str, system_prompt: str, user_prompt: str) -> dict:
+def invoke_llm(provider_cfg: dict, model: str, system_prompt: str, user_prompt: str) -> dict:
     payload = {
         "model": model,
         "messages": [
@@ -368,7 +344,7 @@ def invoke_llm(api_key: str, model: str, system_prompt: str, user_prompt: str) -
         ],
         "response_format": {"type": "json_object"},
     }
-    resp = call_openrouter(api_key, model, payload)
+    resp = call_llm(provider_cfg, model, payload)
     data = parse_llm_response(resp)
     usage = resp.get("usage", {}) or {}
     return {
@@ -487,12 +463,9 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         print(f"ERROR: costo estimado {combined_est:.6f} USD supera --max-usd {max_usd}", file=sys.stderr)
         return 2
 
-    api_key = resolve_api_key(env)
-    if not api_key:
-        print(f"ERROR: ninguna clave definida en .env (buscadas: {', '.join(API_KEY_ENVS)})", file=sys.stderr)
-        return 2
+    provider_cfg = resolve_provider(env, args.provider)
 
-    writer = invoke_llm(api_key, args.writer_model, WRITER_SYSTEM_PROMPT, writer_user)
+    writer = invoke_llm(provider_cfg, args.writer_model, WRITER_SYSTEM_PROMPT, writer_user)
     writer_data = writer["data"]
     scenes = writer_data.get("scenes")
     hook_variant = writer_data.get("hook_variant")
@@ -535,7 +508,7 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
               f"(auditor_est={auditor_est:.6f}, remanente={max_usd - writer_actual_usd:.6f})", file=sys.stderr)
         return 2
 
-    auditor = invoke_llm(api_key, args.auditor_model, AUDITOR_SYSTEM_PROMPT, auditor_user)
+    auditor = invoke_llm(provider_cfg, args.auditor_model, AUDITOR_SYSTEM_PROMPT, auditor_user)
     audit = dict(auditor["data"])
     audit["auditor_model"] = args.auditor_model
 
@@ -622,7 +595,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--max-usd", type=float, default=None, help="tope de gasto (default: min(config, env))")
     p.add_argument("--config", default=str(PROJECT_ROOT / "config" / "scoring.yaml"), help="ruta a scoring.yaml")
     p.add_argument("--ref-transcripts", nargs="*", default=None, help="transcripciones de referencia extra (extract_report.json o texto)")
-    p.add_argument("--dry-run", action="store_true", help="valida insumos y presupuesto sin llamar a OpenRouter")
+    p.add_argument("--provider", default="auto", choices=["auto", "openrouter", "nous"], help="proveedor LLM (auto: OpenRouter si hay OPENROUTER_API_KEY, si no Nous)")
+    p.add_argument("--dry-run", action="store_true", help="valida insumos y presupuesto sin llamar al LLM")
     return p.parse_args(argv)
 
 

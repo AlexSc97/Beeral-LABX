@@ -104,7 +104,7 @@ def make_fake_openrouter(w_data=None, a_data=None):
     w_data = w_data if w_data is not None else writer_data()
     a_data = a_data if a_data is not None else auditor_data()
 
-    def fake(api_key, model, payload):
+    def fake(provider_cfg, model, payload):
         return envelope(w_data) if model == W_MODEL else envelope(a_data)
     return fake
 
@@ -128,7 +128,7 @@ def test_presupuesto_excedido_aborta_antes_http(tmp_path, monkeypatch):
     pc = write_pattern_card(tmp_path, "pc.json", pattern_card())
     cfg = write_cfg(tmp_path)
     called = {"http": False}
-    monkeypatch.setattr(gs, "call_openrouter", lambda *a, **k: called.__setitem__("http", True))
+    monkeypatch.setattr(gs, "call_llm", lambda *a, **k: called.__setitem__("http", True))
     args = build_args(tmp_path, cfg, [pc], **{"--max-usd": "0.000000001"})
     assert gs.run(args, root=tmp_path) == 2
     assert called["http"] is False
@@ -140,7 +140,7 @@ def test_linea_discontinua_exit2(tmp_path, monkeypatch):
     cfg = write_cfg(tmp_path)
     scenes = writer_scenes()
     scenes[1]["start_sec"] = 6.0  # hueco entre escena 1 (fin 5.0) y escena 2
-    monkeypatch.setattr(gs, "call_openrouter", make_fake_openrouter(w_data=writer_data(scenes)))
+    monkeypatch.setattr(gs, "call_llm", make_fake_openrouter(w_data=writer_data(scenes)))
     args = build_args(tmp_path, cfg, [pc])
     assert gs.run(args, root=tmp_path, env={"OPENROUTER_API_KEY": "k", "MAX_DAILY_USD": "1.0"}) == 2
 
@@ -154,7 +154,7 @@ def test_plagio_16_palabras_exit2(tmp_path, monkeypatch):
     cfg = write_cfg(tmp_path)
     scenes = writer_scenes()
     scenes[0]["voiceover_text"] = phrase16
-    monkeypatch.setattr(gs, "call_openrouter", make_fake_openrouter(w_data=writer_data(scenes)))
+    monkeypatch.setattr(gs, "call_llm", make_fake_openrouter(w_data=writer_data(scenes)))
     args = build_args(tmp_path, cfg, [pcp])
     assert gs.run(args, root=tmp_path, env={"OPENROUTER_API_KEY": "k", "MAX_DAILY_USD": "1.0"}) == 2
 
@@ -175,7 +175,7 @@ def test_dry_run_sin_http(tmp_path, monkeypatch):
     pc = write_pattern_card(tmp_path, "pc.json", pattern_card())
     cfg = write_cfg(tmp_path)
     called = {"http": False}
-    monkeypatch.setattr(gs, "call_openrouter", lambda *a, **k: called.__setitem__("http", True))
+    monkeypatch.setattr(gs, "call_llm", lambda *a, **k: called.__setitem__("http", True))
     args = build_args(tmp_path, cfg, [pc], flags=["--dry-run"])
     assert gs.run(args, root=tmp_path) == 0
     assert called["http"] is False
@@ -185,7 +185,7 @@ def test_dry_run_sin_http(tmp_path, monkeypatch):
 def test_corrida_completa_valida(tmp_path, monkeypatch):
     pc = write_pattern_card(tmp_path, "pc.json", pattern_card())
     cfg = write_cfg(tmp_path)
-    monkeypatch.setattr(gs, "call_openrouter", make_fake_openrouter())
+    monkeypatch.setattr(gs, "call_llm", make_fake_openrouter())
     args = build_args(tmp_path, cfg, [pc], **{"--writer-model": W_MODEL, "--auditor-model": A_MODEL})
     assert gs.run(args, root=tmp_path, env={"OPENROUTER_API_KEY": "k", "MAX_DAILY_USD": "1.0"}) == 0
 
@@ -218,17 +218,26 @@ def test_corrida_completa_valida(tmp_path, monkeypatch):
 
 # --- parches de auditoria del bloque 4 ---------------------------------------------------------
 
-def test_nous_api_key_ignorada():
-    assert gs.API_KEY_ENVS == ("OPENROUTER_API_KEY",)
-    assert gs.resolve_api_key({"NOUS_API_KEY": "solo-nous"}) is None
-    assert gs.resolve_api_key({"OPENROUTER_API_KEY": "k"}) == "k"
+def test_nous_auto_resuelve_nous_no_openrouter():
+    cfg = gs.resolve_provider(
+        {"NOUS_API_KEY": "nous-key", "LLM_BASE_URL": "https://inference-api.nousresearch.com/v1"}, "auto")
+    assert cfg["provider"] == "nous"
+    assert cfg["api_key"] == "nous-key"
+    assert "openrouter.ai" not in cfg["base_url"]
+    assert cfg["base_url"] == "https://inference-api.nousresearch.com/v1/chat/completions"
+
+
+def test_provider_openrouter_sin_openrouter_key_falla():
+    with pytest.raises(gs.ConfigError):
+        gs.resolve_provider(
+            {"NOUS_API_KEY": "nous-key", "LLM_BASE_URL": "https://inference-api.nousresearch.com/v1"}, "openrouter")
 
 
 def test_niche_invalido_aborta_antes_http(tmp_path, monkeypatch):
     pc = write_pattern_card(tmp_path, "pc.json", pattern_card())
     cfg = write_cfg(tmp_path)
     called = {"http": False}
-    monkeypatch.setattr(gs, "call_openrouter", lambda *a, **k: called.__setitem__("http", True))
+    monkeypatch.setattr(gs, "call_llm", lambda *a, **k: called.__setitem__("http", True))
     args = build_args(tmp_path, cfg, [pc], **{"--niche": "BAD NICHE"})
     with pytest.raises(gs.ConfigError):
         gs.run(args, root=tmp_path)
@@ -248,14 +257,14 @@ def test_scenes_menos_de_3_aborta_antes_auditor(tmp_path, monkeypatch):
     cfg = write_cfg(tmp_path)
     calls = {"writer": 0, "auditor": 0}
 
-    def fake(api_key, model, payload):
+    def fake(provider_cfg, model, payload):
         if model == W_MODEL:
             calls["writer"] += 1
             return envelope(writer_data(scenes=writer_scenes()[:2]))
         calls["auditor"] += 1
         return envelope(auditor_data())
 
-    monkeypatch.setattr(gs, "call_openrouter", fake)
+    monkeypatch.setattr(gs, "call_llm", fake)
     args = build_args(tmp_path, cfg, [pc])
     assert gs.run(args, root=tmp_path, env={"OPENROUTER_API_KEY": "k", "MAX_DAILY_USD": "1.0"}) == 2
     assert calls["writer"] == 1 and calls["auditor"] == 0

@@ -93,7 +93,7 @@ def mock_etapa1(monkeypatch, transcript="hola mundo", words=None):
     monkeypatch.setattr(dc, "extract_keyframes", fake_keyframes)
 
 
-def fake_openrouter(api_key, model, payload):
+def fake_openrouter(provider_cfg, model, payload):
     content = json.dumps({
         "visual_hook_keyframes": {
             "frame_0_5s": "un perro", "frame_1_5s": "un gato", "frame_3_0s": "un pajaro",
@@ -186,7 +186,7 @@ def test_tope_presupuesto_aborta_antes_http(tmp_path, monkeypatch):
         called["http"] = True
         return {}
 
-    monkeypatch.setattr(dc, "call_openrouter", fake_http)
+    monkeypatch.setattr(dc, "call_llm", fake_http)
     rc = dc.run(run_args(tmp_path, cfg, **{"--max-usd": "0.000000001"}), root=tmp_path)
     assert rc == 2
     assert called["http"] is False
@@ -198,7 +198,7 @@ def test_extract_only_no_llm(tmp_path, monkeypatch):
     cfg = write_cfg(tmp_path)
     mock_etapa1(monkeypatch)
     called = {"http": False}
-    monkeypatch.setattr(dc, "call_openrouter", lambda *a, **k: called.__setitem__("http", True))
+    monkeypatch.setattr(dc, "call_llm", lambda *a, **k: called.__setitem__("http", True))
     assert dc.run(run_args(tmp_path, cfg, flags=["--extract-only"]), root=tmp_path) == 0
     assert called["http"] is False
     runs = sorted((tmp_path / "runs").iterdir())
@@ -209,7 +209,7 @@ def test_dry_run_no_llm(tmp_path, monkeypatch):
     seed_video(tmp_path, "v1")
     cfg = write_cfg(tmp_path)
     called = {"http": False}
-    monkeypatch.setattr(dc, "call_openrouter", lambda *a, **k: called.__setitem__("http", True))
+    monkeypatch.setattr(dc, "call_llm", lambda *a, **k: called.__setitem__("http", True))
     assert dc.run(run_args(tmp_path, cfg, flags=["--dry-run"]), root=tmp_path) == 0
     assert called["http"] is False
 
@@ -219,7 +219,7 @@ def test_corrida_completa_valida(tmp_path, monkeypatch):
     seed_video(tmp_path, "v1")
     cfg = write_cfg(tmp_path)
     mock_etapa1(monkeypatch)
-    monkeypatch.setattr(dc, "call_openrouter", fake_openrouter)
+    monkeypatch.setattr(dc, "call_llm", fake_openrouter)
     env = {"OPENROUTER_API_KEY": "test-key", "MAX_DAILY_USD": "1.0"}
     assert dc.run(run_args(tmp_path, cfg), root=tmp_path, env=env) == 0
 
