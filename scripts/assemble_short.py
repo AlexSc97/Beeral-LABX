@@ -5,13 +5,15 @@ Cadena de montaje:
 1. Valida el guion contra schemas/script_storyboard.json y resuelve activos (o tarjetas placeholder).
 2. Sintetiza la voz ESCENA POR ESCENA con edge-tts pidiendo `boundary="WordBoundary"` (asi cada
    cambio de escena cae exacto en el cambio de frase) y captura offset/duration de cada palabra
-   (ticks de 100ns / 10_000_000 = segundos) desde el texto real del guion. Recorta SOLO el silencio
-   final de cada escena (silenceremove sobre audio invertido) para no desfasar esos offsets, y
-   concatena el audio maestro. faster-whisper queda como fallback automatico si edge-tts devuelve
-   0 eventos WordBoundary.
+   (ticks de 100ns / 10_000_000 = segundos) desde el texto real del guion. Recorta el clip de la
+   escena EXACTAMENTE en `max_word_end + TAIL_PAD_SEC` (0.12s) con `atrim` (nunca el inicio, para
+   no desfasar esos offsets), y concatena el audio maestro. `silenceremove` sobre audio invertido
+   queda solo como fallback cuando una escena no devuelve ningun evento WordBoundary; faster-whisper
+   es el fallback automatico de palabras si la corrida entera devuelve 0 eventos.
 3. Acumula los tiempos de palabra con el offset real de cada escena (ffprobe) y escribe un .ass con
-   barra de titulo fija arriba + subtitulos en zona segura (bloques de hasta 3 palabras, palabra
-   activa en amarillo sobre texto blanco en negrita con contorno negro grueso).
+   barra de titulo fija arriba + subtitulos en zona segura (bloques de hasta 3 palabras y 18
+   caracteres, cerrados antes de desbordar o al terminar frase; palabra activa en amarillo sobre
+   texto blanco en negrita con contorno negro grueso).
 4. Construye un clip 1080x1920@30fps por escena (imagen con zoompan alternado, video .mp4 recortado
    al audio, o tarjeta oscura de previsualizacion).
 5. Mezcla el audio maestro (opcional `--bgm` en loop con fade-out), lo normaliza (loudnorm, -14 LUFS),
@@ -61,6 +63,9 @@ SILENCE_THRESHOLD = "-45dB"
 # Solo se recorta el silencio FINAL de cada escena: recortar el inicial desfasa los offsets que
 # edge-tts reporta en WordBoundary (que se miden sobre el audio crudo de la escena).
 SILENCE_TAIL_KEEP_SEC = 0.05
+# Recorte determinista del final de escena cuando hay WordBoundary: se corta exacto en
+# (ultima palabra + colchon) en vez de depender del detector de silencio.
+TAIL_PAD_SEC = 0.12
 LOUDNORM = "loudnorm=I=-14:TP=-1.5:LRA=11"
 CRF = "20"
 ASS_FONT = "DejaVu Sans"
@@ -71,6 +76,12 @@ ASS_TOP_TITLE_MARGIN_V = 140
 ASS_ACTIVE_COLOUR = "&H0033E0FF&"   # #FFE033 en formato ASS &HAABBGGRR (amarillo, con `&` final)
 ASS_TEXT_COLOUR = "&H00FFFFFF&"     # blanco
 SUBTITLE_MAX_WORDS = 3
+# Un bloque de subtitulo nunca pasa de 18 caracteres visibles: si la palabra siguiente lo
+# desborda, el bloque se cierra antes. Una palabra sola de >18 caracteres va en su propio bloque.
+SUBTITLE_MAX_CHARS = 18
+# Puntuacion fuerte: si la palabra la termina, el bloque se cierra con ella (corte limpio).
+SUBTITLE_STRONG_END = ".?!"
+SUBTITLE_STRONG_END_CLOSERS = "'\"”’»)]"
 SUBTITLE_MAX_SPAN_SEC = 1.4
 SUBTITLE_MIN_WORD_SEC = 0.01
 TICKS_PER_SECOND = 10_000_000        # WordBoundary.offset/duration de edge-tts: ticks de 100ns
@@ -210,9 +221,22 @@ def ass_escape(text: str) -> str:
             .replace("\r", " ").replace("\n", " ").strip())
 
 
+def word_ends_sentence(text: str) -> bool:
+    """True si la palabra cierra frase: termina en `.`, `?` o `!` (ignorando comillas/cierres)."""
+    stripped = str(text).strip().rstrip(SUBTITLE_STRONG_END_CLOSERS)
+    return bool(stripped) and stripped[-1] in SUBTITLE_STRONG_END
+
+
 def group_word_blocks(words: list[dict], max_words: int = SUBTITLE_MAX_WORDS,
-                      max_span_sec: float = SUBTITLE_MAX_SPAN_SEC) -> list[dict]:
-    """Agrupa palabras en bloques de 1..3 palabras con timestamps en segundos (estilo Short)."""
+                      max_span_sec: float = SUBTITLE_MAX_SPAN_SEC,
+                      max_chars: int = SUBTITLE_MAX_CHARS) -> list[dict]:
+    """Agrupa palabras en bloques de 1..3 palabras con timestamps en segundos (estilo Short).
+
+    Un bloque se cierra ANTES de la palabra siguiente si: ya tiene `max_words`, el span supera
+    `max_span_sec`, o el texto unido pasaria de `max_chars` caracteres (una palabra sola mas larga
+    que `max_chars` va en su propio bloque). Tambien se cierra con la palabra actual si esta
+    termina frase (`word_ends_sentence`: `.`, `?`, `!`) para que el corte coincida con el guion.
+    """
     cleaned = []
     for w in words:
         text = str(w.get("word", w.get("text", ""))).strip()
@@ -226,15 +250,18 @@ def group_word_blocks(words: list[dict], max_words: int = SUBTITLE_MAX_WORDS,
     blocks: list[list[dict]] = []
     current: list[dict] = []
     for w in cleaned:
-        if not current:
-            current = [w]
-            continue
-        span = w["end"] - current[0]["start"]
-        if len(current) < max_words and span <= max_span_sec:
-            current.append(w)
-        else:
+        if current:
+            span = w["end"] - current[0]["start"]
+            joined_chars = len(" ".join([c["text"] for c in current] + [w["text"]]))
+            fits = (len(current) < max_words and span <= max_span_sec
+                    and joined_chars <= max_chars)
+            if not fits:
+                blocks.append(current)
+                current = []
+        current.append(w)
+        if word_ends_sentence(w["text"]):
             blocks.append(current)
-            current = [w]
+            current = []
     if current:
         blocks.append(current)
 
@@ -291,7 +318,7 @@ PlayResY: {height}
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: TopTitle,{font},44,&H00FFFFFF,&H000000FF,&H00000000,&H8C000000,-1,0,0,0,100,100,1,0,3,14,0,8,50,50,{title_margin},1
-Style: Words,{font},{words_size},&H0033E0FF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,1,0,1,8,0,2,80,80,{words_margin},1
+Style: Words,{font},{words_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,1,0,1,8,0,2,80,80,{words_margin},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -400,12 +427,13 @@ def _whisper_words(master_audio: Path, model_name: str, language: str = "es") ->
 
 # ------------------------------------------------------------------------------- audio
 def trim_silence(src: Path, dst: Path) -> None:
-    """Recorta SOLO el silencio final del audio de una escena.
+    """FALLBACK: recorta SOLO el silencio final del audio de una escena con `silenceremove`.
 
-    No se toca el silencio inicial a proposito: los offsets de `WordBoundary` de edge-tts se
-    miden sobre el audio crudo de la escena, y recortar el arranque los desfasaria respecto al
-    audio concatenado. Se invierte el audio, se recorta el silencio inicial (que era el final) y
-    se vuelve a invertir.
+    Solo se usa cuando la escena no devolvio eventos `WordBoundary` (no hay un final de voz
+    conocido). No se toca el silencio inicial a proposito: los offsets de `WordBoundary` de
+    edge-tts se miden sobre el audio crudo de la escena, y recortar el arranque los desfasaria
+    respecto al audio concatenado. Se invierte el audio, se recorta el silencio inicial (que era
+    el final) y se vuelve a invertir.
     """
     af = (f"areverse,"
           f"silenceremove=start_periods=1:start_silence={SILENCE_TAIL_KEEP_SEC}"
@@ -413,6 +441,20 @@ def trim_silence(src: Path, dst: Path) -> None:
           f"areverse")
     _run_cmd(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
               "-af", af, "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le", str(dst)])
+
+
+def trim_to_word_end(src: Path, dst: Path, end_sec: float) -> None:
+    """Recorta el clip de una escena EXACTAMENTE en `end_sec` segundos (determinista).
+
+    Se usa cuando la escena devolvio `WordBoundary`: el final es `max_word_end + TAIL_PAD_SEC`,
+    asi las pausas muertas entre escenas quedan iguales siempre (sin depender del detector de
+    silencio). El inicio NO se toca (`atrim=start=0`) para no mover los offsets de las palabras.
+    """
+    if end_sec <= 0:
+        raise ToolError(f"fin de recorte invalido para {src}: {end_sec}")
+    _run_cmd(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
+              "-af", f"atrim=start=0:end={float(end_sec):.3f}",
+              "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le", str(dst)])
 
 
 def concat_audio(parts: list[Path], dst: Path, list_file: Path) -> None:
@@ -733,7 +775,12 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
             if text:
                 mp3 = tmp / f"scene_{idx:02d}.mp3"
                 local_words = _tts_synthesize(text, args.voice, args.rate, mp3) or []
-                trim_silence(mp3, wav)
+                if local_words:
+                    # recorte determinista: corta exacto en la ultima palabra + colchon
+                    word_end = max(float(w["end"]) for w in local_words)
+                    trim_to_word_end(mp3, wav, word_end + TAIL_PAD_SEC)
+                else:
+                    trim_silence(mp3, wav)
             else:
                 make_silent_scene(wav, declared[idx])
             dur = _ffprobe_duration(wav)

@@ -257,17 +257,20 @@ def test_build_ass_titulo_y_palabras():
     assert fields[18] == "8"            # Alignment 8 = top-center
     assert fields[21] == "140"          # MarginV seguro de la barra superior
     assert "&H8C000000" in top_style    # fondo negro ~45% opaco
-    # subtitulos en zona segura: bloque de hasta 3 palabras, palabra activa amarilla sobre blanco
+    # subtitulos en zona segura: bloque de hasta 3 palabras, texto blanco y solo la palabra
+    # activa en amarillo via override inline (el estilo NO lleva amarillo)
     words_style = next(line for line in ass.splitlines() if line.startswith("Style: Words,"))
     wfields = words_style.split(",")
     assert wfields[1] == "DejaVu Sans"
-    assert wfields[3] == "&H0033E0FF"   # #FFE033 (amarillo) para la palabra activa
+    assert wfields[3] == "&H00FFFFFF"   # PrimaryColour blanco: el texto base no brilla
     assert wfields[4] == "&H00FFFFFF"   # blanco para el resto
+    assert "&H0033E0FF" not in words_style   # el amarillo vive solo en el override inline
     assert wfields[5] == "&H00000000"   # contorno negro
     assert wfields[7] == "-1" and wfields[18] == "2"
     assert wfields[16] == "8"           # contorno grueso
     assert wfields[21] == "500"         # MarginV zona segura Shorts (480-540)
     assert 480 <= int(wfields[21]) <= 540
+    assert f"{{\\c{asm.ASS_ACTIVE_COLOUR}}}" == ACTIVE_OPEN   # &H0033E0FF solo aqui
 
     dialogues = [line for line in events if line.startswith("Dialogue:")]
     assert dialogues[0] == "Dialogue: 0,0:00:00.00,0:00:06.00,TopTitle,,0,0,0,,SI FUERAS UN AJOLOTE"
@@ -292,6 +295,56 @@ def test_group_word_blocks_max_tres_palabras_y_orden():
     assert all(1 <= len(b["words"]) <= 3 for b in blocks)
     assert all(len(b["text"].split()) <= 3 for b in blocks)
     assert all(b["end"] > b["start"] for b in blocks)
+
+
+def test_bloque_se_cierra_por_presupuesto_de_18_caracteres():
+    words = [
+        {"word": "Regeneras", "start": 0.0, "end": 0.4},     # 9
+        {"word": "patas", "start": 0.4, "end": 0.7},         # +6 = 15 -> cabe
+        {"word": "ojos", "start": 0.7, "end": 1.0},          # +5 = 20 -> no cabe
+        {"word": "y", "start": 1.0, "end": 1.1},
+    ]
+    blocks = asm.group_word_blocks(words)
+    assert [b["text"] for b in blocks] == ["Regeneras patas", "ojos y"]
+    assert all(len(b["text"]) <= asm.SUBTITLE_MAX_CHARS for b in blocks)
+    assert asm.SUBTITLE_MAX_CHARS == 18
+
+
+def test_palabra_mas_larga_que_18_caracteres_va_sola():
+    larga = "electroencefalografista"                     # 23 caracteres > 18
+    words = [
+        {"word": larga, "start": 0.0, "end": 0.9},
+        {"word": "y", "start": 0.9, "end": 1.0},
+    ]
+    blocks = asm.group_word_blocks(words)
+    assert [b["text"] for b in blocks] == [larga, "y"]
+    assert blocks[0]["words"][0]["text"] == larga
+
+
+def test_puntuacion_fuerte_cierra_el_bloque_antes_de_llenarlo():
+    words = [
+        {"word": "Hola.", "start": 0.0, "end": 0.3},
+        {"word": "que", "start": 0.3, "end": 0.4},
+        {"word": "tal", "start": 0.4, "end": 0.5},
+        {"word": "estas", "start": 0.5, "end": 0.7},
+    ]
+    blocks = asm.group_word_blocks(words)
+    # sin la regla de puntuacion seria ["Hola. que tal", "estas"]
+    assert [b["text"] for b in blocks] == ["Hola.", "que tal estas"]
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Hola.", True),
+    ("¿sigues?", True),
+    ("¡no!", True),
+    ('"fin."', True),
+    ("patas,", False),
+    ("puntos suspensivos...", True),
+    ("hola", False),
+    ("", False),
+])
+def test_word_ends_sentence(text, expected):
+    assert asm.word_ends_sentence(text) is expected
 
 
 def test_ass_escapa_llaves_y_saltos():
@@ -612,6 +665,60 @@ def test_trim_silence_solo_recorta_el_final(root, monkeypatch):
     af = cmd[cmd.index("-af") + 1]
     assert af == "areverse,silenceremove=start_periods=1:start_silence=0.05:start_threshold=-45dB,areverse"
     assert not af.startswith("silenceremove")        # no recorta el silencio inicial
+
+
+def test_trim_to_word_end_corta_exacto_sin_mover_el_inicio(root, monkeypatch):
+    calls = []
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd(calls=calls))
+    asm.trim_to_word_end(root / "in.mp3", root / "out.wav", 1.22)
+    cmd = calls[0][0]
+    af = cmd[cmd.index("-af") + 1]
+    assert af == "atrim=start=0:end=1.220"           # inicio intacto, final determinista
+    assert "silenceremove" not in af and "areverse" not in af
+    assert cmd[cmd.index("-ac") + 1] == "1"
+    assert cmd[cmd.index("-ar") + 1] == "48000"
+    assert Path(cmd[-1]).name == "out.wav"
+
+
+def test_trim_to_word_end_rechaza_fin_invalido(root):
+    with pytest.raises(asm.ToolError):
+        asm.trim_to_word_end(root / "a.mp3", root / "b.wav", 0.0)
+
+
+def test_recorte_determinista_cuando_hay_wordboundary(root, monkeypatch):
+    """Con WordBoundary el final de cada escena es max_word_end + 0.12s, sin silenceremove."""
+    p = write_script(root)
+    calls = []
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd(calls=calls))
+    monkeypatch.setattr(asm, "_tts_synthesize", fake_tts_boundary())
+    monkeypatch.setattr(asm, "_whisper_words", lambda *a, **k: pytest.fail("whisper no debe llamarse"))
+
+    assert asm.run(args_for(p, ["--export-timing-only"]), root=root, now_fn=lambda: T0) == 0
+
+    trims = [c[0] for c in calls if c[0][0] == "ffmpeg" and "-af" in c[0] and "atrim=" in c[0][c[0].index("-af") + 1]]
+    ends = [c[c.index("-af") + 1] for c in trims]
+    assert ends == [
+        f"atrim=start=0:end={1.10 + 0.12:.3f}",      # escena 1: ultima palabra "ajolote," 1.10s
+        f"atrim=start=0:end={0.70 + 0.12:.3f}",      # escena 2: "patas," 0.70s
+        f"atrim=start=0:end={0.20 + 0.12:.3f}",      # escena 3: "Pero" 0.20s
+    ]
+    assert asm.TAIL_PAD_SEC == 0.12
+    # el fallback de silencio no se usa cuando hay WordBoundary
+    assert not any("silenceremove" in " ".join(c[0]) for c in calls)
+
+
+def test_silenceremove_solo_como_fallback_sin_wordboundary(root, monkeypatch):
+    p = write_script(root)
+    calls = []
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd(calls=calls))
+    monkeypatch.setattr(asm, "_tts_synthesize", fake_tts())        # 0 eventos WordBoundary
+    monkeypatch.setattr(asm, "_whisper_words", lambda *a, **k: list(FAKE_WORDS))
+
+    assert asm.run(args_for(p, ["--placeholder-visuals"]), root=root, now_fn=lambda: T0) == 0
+
+    dashes = [" ".join(c[0]) for c in calls if c[0][0] == "ffmpeg"]
+    assert not any("atrim=" in d for d in dashes)                  # sin recorte determinista
+    assert sum(1 for d in dashes if "areverse" in d) == 3          # una por escena, fallback
 
 
 # --- puente Audio-First: --export-timing-only -------------------------------------------------
