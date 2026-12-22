@@ -15,7 +15,9 @@ Cadena de montaje:
    caracteres, cerrados antes de desbordar o al terminar frase; palabra activa en amarillo sobre
    texto blanco en negrita con contorno negro grueso).
 4. Construye un clip 1080x1920@30fps por escena (imagen con zoompan alternado, video .mp4 recortado
-   al audio, o tarjeta oscura de previsualizacion).
+   al audio, o tarjeta oscura de previsualizacion). Los clips de material REAL (imagenes/video via
+   `--assets-dir`) llevan una viñeta sutil (`vignette=PI/5`) que oscurece los bordes para asegurar
+   contraste del titulo y los subtitulos; las tarjetas placeholder no la necesitan (ya son oscuras).
 5. Mezcla el audio maestro (opcional `--bgm` en loop con fade-out), lo normaliza (loudnorm, -14 LUFS),
    quema los subtitulos y exporta a runs/<run_id>/output/{<script_id>.mp4, <script_id>.ass,
    master.wav} + runs/<run_id>/render_summary.json.
@@ -100,6 +102,10 @@ TOP_TITLE_MAX_CHARS = 70
 ASS_MIN_BLOCK_SEC = 0.12
 ZOOM_STEP = 0.0010
 ZOOM_MAX = 1.10
+# Legibilidad sobre material real: viñeta sutil que oscurece los bordes del encuadre para que el
+# titulo y los subtitulos no compitan con fondos claros. Solo se aplica a clips de imagen/video
+# reales (`--assets-dir`), nunca a las tarjetas placeholder (ya son oscuras por construccion).
+VIGNETTE_FILTER = "vignette=PI/5"
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 VIDEO_EXTS = (".mp4",)
 EXIT_CONFIG = 2
@@ -542,6 +548,7 @@ def build_master_audio(voice_master: Path, dst: Path, *, bgm: Path | None = None
 
 # ------------------------------------------------------------------------------- video
 def build_image_clip(asset: Path, duration_sec: float, out: Path, *, zoom_in: bool) -> None:
+    """Clip 1080x1920 a partir de una imagen real: zoompan alternado + viñeta de legibilidad."""
     frames = max(1, int(round(duration_sec * FPS)))
     if zoom_in:
         zexpr = f"min({ZOOM_MAX},1.0+{ZOOM_STEP}*on)"
@@ -550,7 +557,8 @@ def build_image_clip(asset: Path, duration_sec: float, out: Path, *, zoom_in: bo
     vf = (f"scale={WIDTH * 2}:{HEIGHT * 2}:force_original_aspect_ratio=increase,"
           f"crop={WIDTH * 2}:{HEIGHT * 2},"
           f"zoompan=z='{zexpr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-          f"d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1,format=yuv420p")
+          f"d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},setsar=1,"
+          f"{VIGNETTE_FILTER},format=yuv420p")
     _run_cmd(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(asset),
               "-vf", vf, "-t", f"{duration_sec:.3f}", "-an",
               "-c:v", "libx264", "-preset", "veryfast", "-crf", CRF, "-pix_fmt", "yuv420p",
@@ -558,8 +566,9 @@ def build_image_clip(asset: Path, duration_sec: float, out: Path, *, zoom_in: bo
 
 
 def build_video_clip(asset: Path, duration_sec: float, out: Path) -> None:
+    """Clip 1080x1920 a partir de un video real (reciclado hasta llenar el audio) + viñeta."""
     vf = (f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,"
-          f"crop={WIDTH}:{HEIGHT},fps={FPS},setsar=1,format=yuv420p")
+          f"crop={WIDTH}:{HEIGHT},fps={FPS},setsar=1,{VIGNETTE_FILTER},format=yuv420p")
     _run_cmd(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-stream_loop", "-1",
               "-i", str(asset), "-t", f"{duration_sec:.3f}", "-vf", vf, "-an",
               "-c:v", "libx264", "-preset", "veryfast", "-crf", CRF, "-pix_fmt", "yuv420p",

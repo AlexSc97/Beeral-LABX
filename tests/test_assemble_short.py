@@ -550,6 +550,46 @@ def test_activo_mp4_se_escala_y_recicla_hasta_el_audio(root, monkeypatch):
     assert "scene_02.mp4" in video_cmds[0]
 
 
+def test_clips_de_material_real_llevan_vignette(root, monkeypatch):
+    """Con --assets-dir todo clip real (imagen o video) se oscurece en los bordes: contraste del texto."""
+    p = write_script(root)
+    assets = make_assets_dir(root, indices=(1, 3), kind="png")
+    (assets / "scene_02.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    calls = []
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd(calls=calls))
+    monkeypatch.setattr(asm, "_tts_synthesize", fake_tts())
+    monkeypatch.setattr(asm, "_whisper_words", lambda *a, **k: list(FAKE_WORDS))
+
+    assert asm.run(args_for(p, ["--assets-dir", str(assets)]), root=root, now_fn=lambda: T0) == 0
+
+    assert asm.VIGNETTE_FILTER == "vignette=PI/5"
+    dash = [" ".join(c[0]) for c in calls if c[0][0] == "ffmpeg"]
+    clip_cmds = [c for c in dash if "-vf " in c and asm.VIGNETTE_FILTER in c]
+    assert len(clip_cmds) == 3                       # 2 imagenes + 1 video, todas con viñeta
+    assert sum(1 for c in clip_cmds if "zoompan=" in c) == 2
+    assert sum(1 for c in clip_cmds if "-stream_loop" in c) == 1
+    # la viñeta va despues del escalado/zoom y antes de fijar el pixel format de salida
+    for c in clip_cmds:
+        vf = c.split("-vf ", 1)[1].split(" -", 1)[0]
+        assert vf.index(asm.VIGNETTE_FILTER) > vf.index("setsar=1")
+        assert vf.endswith("format=yuv420p")
+    # el filtro se aplica temprano (al clip), no se re-cocina el video ya concatenado
+    burn = [c for c in dash if "ass=subs.ass" in c]
+    assert len(burn) == 1 and "vignette" not in burn[0]
+
+
+def test_placeholder_visuals_no_lleva_vignette(root, monkeypatch):
+    """Las tarjetas placeholder ya son oscuras: la viñeta solo aplica a material real."""
+    p = write_script(root)
+    calls = []
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd(calls=calls))
+    monkeypatch.setattr(asm, "_tts_synthesize", fake_tts())
+    monkeypatch.setattr(asm, "_whisper_words", lambda *a, **k: list(FAKE_WORDS))
+
+    assert asm.run(args_for(p, ["--placeholder-visuals"]), root=root, now_fn=lambda: T0) == 0
+    assert not any("vignette" in " ".join(c[0]) for c in calls)
+
+
 def test_flag_language_default_es_y_override(root):
     p = write_script(root)
     assert asm.parse_args(["--script", str(p)]).language == "es"
