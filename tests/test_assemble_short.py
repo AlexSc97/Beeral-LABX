@@ -347,6 +347,52 @@ def test_word_ends_sentence(text, expected):
     assert asm.word_ends_sentence(text) is expected
 
 
+def test_mark_sentence_ends_cruza_tokens_sin_puntuacion():
+    """edge-tts entrega "hambre" (sin punto) y el guion dice "hambre.": se cruzan en orden."""
+    tokens = ["Estás", "con", "hambre", "El", "agua", "te", "llama"]
+    words = [{"word": t, "start": i * 0.2, "end": i * 0.2 + 0.2} for i, t in enumerate(tokens)]
+    flags = asm.mark_sentence_ends(words, "Estás con hambre. El agua te llama:")
+    assert flags == [False, False, True, False, False, False, False]
+
+
+def test_mark_sentence_ends_tolera_tokens_que_faltan():
+    """Si una palabra no aparece en el guion no se desalinea el resto de la marca."""
+    words = [{"word": "Estás", "start": 0.0, "end": 0.2},
+             {"word": "hambre", "start": 0.2, "end": 0.5},
+             {"word": "Sales", "start": 0.5, "end": 0.8}]
+    flags = asm.mark_sentence_ends(words, "Estás con hambre. Sales a tierra.")
+    assert flags == [False, True, False]
+
+
+def test_bloque_se_cierra_por_puntuacion_del_guion():
+    tokens = ["El", "agua", "llama", "Sales"]
+    words = [{"word": t, "start": i * 0.2, "end": i * 0.2 + 0.2} for i, t in enumerate(tokens)]
+    # los tokens no traen el punto: el cierre sale del voiceover_text original
+    blocks = asm.group_word_blocks(words, punctuation_text="El agua llama. Sales a tierra.")
+    assert [b["text"] for b in blocks] == ["El agua llama", "Sales"]
+
+
+def test_build_ass_cierra_bloque_en_punto_del_guion():
+    tokens = ["El", "agua", "llama", "Sales"]
+    words = [{"word": t, "start": i * 0.2, "end": i * 0.2 + 0.2} for i, t in enumerate(tokens)]
+    ass = asm.build_ass("mi_script", "TITULAR", words, 1.0,
+                        punctuation_text="El agua llama. Sales a tierra.")
+    assert ass_block_texts(ass) == ["El agua llama", "Sales"]
+
+
+def ass_block_texts(ass_text):
+    """Textos de bloque unicos y consecutivos de un .ass (sin overrides de color)."""
+    import re
+    out = []
+    for line in ass_text.splitlines():
+        if ",Words,," not in line:
+            continue
+        text = re.sub(r"\{[^}]*\}", "", line.split(",,0,0,0,,", 1)[1])
+        if not out or out[-1] != text:
+            out.append(text)
+    return out
+
+
 def test_ass_escapa_llaves_y_saltos():
     assert asm.ass_escape("a{b}\\nc\nd") == "a(b)/nc d"
 
@@ -629,6 +675,28 @@ def test_wordboundary_sin_whisper_offsets_por_escena(root, monkeypatch):
     # escena 3 arranca en 4.0s -> "Pero" activo de 4.00 a 4.20
     assert ("Dialogue: 0,0:00:04.00,0:00:04.20,Words,,0,0,0,,"
             f"{ACTIVE_OPEN}Pero{ACTIVE_CLOSE}") in ass
+
+
+def test_run_cierra_bloque_en_el_punto_del_voiceover(root, monkeypatch):
+    """En la corrida real los tokens de edge-tts vienen sin punto: el bloque cierra con el guion."""
+    scenes = three_scenes()
+    scenes[0]["voiceover_text"] = "El agua llama. Sales a tierra."
+    p = write_script(root, storyboard(scenes=scenes))
+    tokens = ["El", "agua", "llama", "Sales"]
+
+    def tts(text, voice, rate, out_path):
+        Path(out_path).write_bytes(b"MP3")
+        if text != scenes[0]["voiceover_text"]:
+            return []
+        return [{"word": t, "start": i * 0.2, "end": i * 0.2 + 0.2} for i, t in enumerate(tokens)]
+
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd())
+    monkeypatch.setattr(asm, "_tts_synthesize", tts)
+    monkeypatch.setattr(asm, "_whisper_words", lambda *a, **k: pytest.fail("no debe llamarse"))
+
+    assert asm.run(args_for(p, ["--export-timing-only"]), root=root, now_fn=lambda: T0) == 0
+    ass = (root / "runs" / RUN_ID / "output" / "si_fueras_animal_test.ass").read_text(encoding="utf-8")
+    assert ass_block_texts(ass) == ["El agua llama", "Sales"]
 
 
 def test_fallback_a_whisper_cuando_no_hay_wordboundary(root, monkeypatch):

@@ -82,6 +82,8 @@ SUBTITLE_MAX_CHARS = 18
 # Puntuacion fuerte: si la palabra la termina, el bloque se cierra con ella (corte limpio).
 SUBTITLE_STRONG_END = ".?!"
 SUBTITLE_STRONG_END_CLOSERS = "'\"”’»)]"
+# Cuantos tokens del guion se saltan como maximo al cruzar la palabra con su token original.
+SENTENCE_MATCH_LOOKAHEAD = 12
 SUBTITLE_MAX_SPAN_SEC = 1.4
 SUBTITLE_MIN_WORD_SEC = 0.01
 TICKS_PER_SECOND = 10_000_000        # WordBoundary.offset/duration de edge-tts: ticks de 100ns
@@ -227,15 +229,45 @@ def word_ends_sentence(text: str) -> bool:
     return bool(stripped) and stripped[-1] in SUBTITLE_STRONG_END
 
 
+def _norm_token(text: str) -> str:
+    """Forma comparable de un token: minusculas y sin puntuacion en los extremos."""
+    return re.sub(r"^\W+|\W+$", "", str(text).lower())
+
+
+def mark_sentence_ends(words: list[dict], punctuation_text: str) -> list[bool]:
+    """Bandera por palabra: True si esa palabra cierra frase en `punctuation_text`.
+
+    edge-tts entrega los tokens `WordBoundary` SIN la puntuacion final ("tiempo", no "tiempo."),
+    asi que el cierre de frase no se puede leer del token: se cruzan las palabras en orden contra
+    el texto original del guion. La busqueda avanza de forma tolerante (la tokenizacion de
+    edge-tts/whisper puede diferir) sin desalinear el resto.
+    """
+    tokens = str(punctuation_text or "").split()
+    flags = [False] * len(words)
+    cursor = 0
+    for k, w in enumerate(words):
+        norm = _norm_token(w.get("word", w.get("text", "")))
+        if not norm:
+            continue
+        for j in range(cursor, min(len(tokens), cursor + SENTENCE_MATCH_LOOKAHEAD)):
+            if _norm_token(tokens[j]) == norm:
+                flags[k] = word_ends_sentence(tokens[j])
+                cursor = j + 1
+                break
+    return flags
+
+
 def group_word_blocks(words: list[dict], max_words: int = SUBTITLE_MAX_WORDS,
                       max_span_sec: float = SUBTITLE_MAX_SPAN_SEC,
-                      max_chars: int = SUBTITLE_MAX_CHARS) -> list[dict]:
+                      max_chars: int = SUBTITLE_MAX_CHARS,
+                      punctuation_text: str | None = None) -> list[dict]:
     """Agrupa palabras en bloques de 1..3 palabras con timestamps en segundos (estilo Short).
 
     Un bloque se cierra ANTES de la palabra siguiente si: ya tiene `max_words`, el span supera
     `max_span_sec`, o el texto unido pasaria de `max_chars` caracteres (una palabra sola mas larga
     que `max_chars` va en su propio bloque). Tambien se cierra con la palabra actual si esta
-    termina frase (`word_ends_sentence`: `.`, `?`, `!`) para que el corte coincida con el guion.
+    termina frase (`.`, `?`, `!`) en `punctuation_text` (o en el propio token si no se da el texto)
+    para que el corte coincida con el guion.
     """
     cleaned = []
     for w in words:
@@ -247,9 +279,14 @@ def group_word_blocks(words: list[dict], max_words: int = SUBTITLE_MAX_WORDS,
         cleaned.append({"text": text, "start": start, "end": max(end, start + SUBTITLE_MIN_WORD_SEC)})
     cleaned.sort(key=lambda w: w["start"])
 
+    if punctuation_text is None:
+        ends = [word_ends_sentence(c["text"]) for c in cleaned]
+    else:
+        ends = mark_sentence_ends(cleaned, punctuation_text)
+
     blocks: list[list[dict]] = []
     current: list[dict] = []
-    for w in cleaned:
+    for w, closes in zip(cleaned, ends):
         if current:
             span = w["end"] - current[0]["start"]
             joined_chars = len(" ".join([c["text"] for c in current] + [w["text"]]))
@@ -259,7 +296,7 @@ def group_word_blocks(words: list[dict], max_words: int = SUBTITLE_MAX_WORDS,
                 blocks.append(current)
                 current = []
         current.append(w)
-        if word_ends_sentence(w["text"]):
+        if closes:
             blocks.append(current)
             current = []
     if current:
@@ -325,11 +362,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
 
 
-def build_ass(script_id: str, top_title: str, words: list[dict], total_duration_sec: float) -> str:
+def build_ass(script_id: str, top_title: str, words: list[dict], total_duration_sec: float,
+              punctuation_text: str | None = None) -> str:
     """Genera el .ass: barra de titulo fija arriba + subtitulos por bloques de hasta 3 palabras.
 
     La palabra activa de cada bloque se resalta en amarillo (#FFE033) sobre texto blanco en
     negrita con contorno negro grueso; los subtitulos van en zona segura (MarginV ~500).
+    `punctuation_text` es el voiceover original: de ahi sale el cierre de frase de cada bloque
+    (los tokens de edge-tts llegan sin puntuacion).
     """
     title = ass_escape(top_title)[:TOP_TITLE_MAX_CHARS] or ass_escape(script_id)
     lines = [ASS_HEADER_TMPL.format(title=ass_escape(script_id), width=WIDTH, height=HEIGHT,
@@ -338,7 +378,7 @@ def build_ass(script_id: str, top_title: str, words: list[dict], total_duration_
                                     words_margin=ASS_WORDS_MARGIN_V)]
     end_total = fmt_ass_time(total_duration_sec)
     lines.append(f"Dialogue: 0,{fmt_ass_time(0.0)},{end_total},TopTitle,,0,0,0,,{title}")
-    for block in group_word_blocks(words):
+    for block in group_word_blocks(words, punctuation_text=punctuation_text):
         for start, end, text in _ass_active_word_lines(block):
             lines.append(f"Dialogue: 0,{fmt_ass_time(start)},{fmt_ass_time(end)},"
                          f"Words,,0,0,0,,{text}")
@@ -721,6 +761,10 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         print("ERROR de configuracion: --top-title vacio y el guion no tiene topic utilizable", file=sys.stderr)
         return EXIT_CONFIG
 
+    # texto original del guion (con puntuacion) para cerrar bloques al final de frase: los
+    # tokens de edge-tts/whisper llegan sin el punto, la coma o el signo de interrogacion.
+    punctuation_text = " ".join(str(s.get("voiceover_text") or "") for s in scenes)
+
     assets: dict[int, Path] = {}
     if args.export_timing_only:
         assets_mode = "timing_only"
@@ -819,7 +863,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
             word_source = "edge-tts-wordboundary"
         words = [w for sw in scene_words for w in sw]
 
-        ass_text = build_ass(script_id, top_title, words, total_audio)
+        ass_text = build_ass(script_id, top_title, words, total_audio,
+                             punctuation_text=punctuation_text)
         ass_out = out_dir / f"{script_id}.ass"
         ass_out.write_text(ass_text, encoding="utf-8")
         (tmp / "subs.ass").write_text(ass_text, encoding="utf-8")
@@ -842,7 +887,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
             print(f"[ok] {manifest_path} ({manifest['total_frames']} frames @ {FPS}fps, "
                   f"{manifest['total_duration_sec']}s)")
             print(f"[ok] {master_out}")
-            print(f"[ok] {ass_out} ({len(group_word_blocks(words))} bloques de subtitulo, {word_source})")
+            print(f"[ok] {ass_out} ({len(group_word_blocks(words, punctuation_text=punctuation_text))} "
+                  f"bloques de subtitulo, {word_source})")
             return 0
 
         # 4) clips por escena
@@ -889,7 +935,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
             "audio_duration_sec": round(total_audio, 3),
             "declared_duration_sec": round(sum(declared.values()), 3),
             "scenes": scene_rows,
-            "subtitles": {"style": "ass", "word_blocks": len(group_word_blocks(words)),
+            "subtitles": {"style": "ass",
+                          "word_blocks": len(group_word_blocks(words, punctuation_text=punctuation_text)),
                           "words": len(words), "word_source": word_source,
                           "whisper_fallback": whisper_fallback},
             "output_mp4": str(mp4_out.relative_to(root)),
