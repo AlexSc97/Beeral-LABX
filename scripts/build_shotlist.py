@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""Genera shotlist.json y shot_01.json (paquete compacto para Antigravity + Blender MCP)
+"""Genera shotlist.json y los paquetes compactos shot_XX.json (para Antigravity + Blender MCP)
 a partir del timing_manifest.json de un run del Bloque 5.
 
 Uso:
     .venv/Scripts/python.exe scripts/build_shotlist.py \
         --timing-manifest runs/render_XXXX/timing_manifest.json
+
+    # Paquete completo: un shot_XX.json por escena en <run>/shots/, apuntando al master:
+    .venv/Scripts/python.exe scripts/build_shotlist.py \
+        --timing-manifest runs/render_XXXX/timing_manifest.json \
+        --all-shots --template-blend assets/3d/templates/spino_hero_master.blend
+
+Compatibilidad: sin --all-shots el comportamiento es identico al anterior (escribe
+shotlist.json + shot_01.json con rutas absolutas en la carpeta del run).
 """
 from __future__ import annotations
 
@@ -31,6 +39,22 @@ STOPWORDS = {
 
 def _norm(p: Path) -> str:
     return str(p.resolve()).replace("\\", "/")
+
+
+def _rel(p: Path) -> str:
+    """Ruta POSIX relativa a la raiz del proyecto si esta dentro; si no, absoluta normalizada."""
+    try:
+        return p.resolve().relative_to(PROJECT_ROOT.resolve()).as_posix()
+    except ValueError:
+        return _norm(p)
+
+
+def _resolve(p: str | Path) -> Path:
+    """Resuelve una ruta relativa contra la raiz del proyecto (no contra el CWD)."""
+    path = Path(p).expanduser()
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    return path.resolve()
 
 
 def _keywords(word_timings: list[dict], max_beats: int = 8) -> list[dict]:
@@ -68,8 +92,38 @@ def _first_reference(refs_dir: Path) -> Path | None:
     return None
 
 
+def _full_word_timings(raw_scene: dict) -> list[dict]:
+    return [
+        {"word": w["word"], "start_sec": w["start_sec"], "end_sec": w["end_sec"]}
+        for w in raw_scene.get("word_timings", [])
+    ]
+
+
+def _local_word_timings(raw_scene: dict, fps: int, frames: int) -> list[dict]:
+    """Word timings con beat local del clip (.blend): local_start_sec y local_frame (1..frames).
+
+    Los word_timings del manifiesto son absolutos respecto al Short completo; aqui se
+    restan contra `start_sec` de la escena para que el director 3D no tenga que restar nada.
+    """
+    scene_start = float(raw_scene.get("start_sec", 0.0))
+    beats = []
+    for w in raw_scene.get("word_timings", []):
+        rel_sec = max(0.0, float(w["start_sec"]) - scene_start)
+        local_frame = int(round(rel_sec * fps)) + 1
+        local_frame = max(1, min(frames, local_frame))
+        beats.append({
+            "word": w["word"],
+            "start_sec": w["start_sec"],
+            "end_sec": w["end_sec"],
+            "local_start_sec": round(rel_sec, 3),
+            "local_frame": local_frame,
+        })
+    return beats
+
+
 def build(timing_manifest: Path, template_blend: Path, models_dir: Path,
-          references_dir: Path, output_dir: Path | None = None) -> dict:
+          references_dir: Path, output_dir: Path | None = None,
+          all_shots: bool = False) -> dict:
     manifest = json.loads(timing_manifest.read_text(encoding="utf-8"))
     run_dir = timing_manifest.parent
     output_dir = output_dir or run_dir
@@ -111,13 +165,51 @@ def build(timing_manifest: Path, template_blend: Path, models_dir: Path,
         "primary_asset": _norm(primary_asset) if primary_asset else None,
         "primary_asset_meta": _norm(Path(str(primary_asset) + ".meta.json")) if primary_asset else None,
         "look_reference": _norm(reference) if reference else None,
-        "master_audio": _norm(PROJECT_ROOT / str(manifest.get("master_audio_path", "").replace("\\", "/"))),
+        "master_audio": _norm(PROJECT_ROOT / str(manifest.get("master_audio_path", "")).replace("\\", "/")),
         "shots": shotlist_scenes,
     }
     (output_dir / "shotlist.json").write_text(
         json.dumps(shotlist, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    # --- shot_01.json: paquete ultra-compacto para Escena 1 ---
+    # --- --all-shots: un shot_XX.json por escena dentro de <output_dir>/shots/ ---
+    if all_shots:
+        shots_dir = output_dir / "shots"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        assets_3d_dir = run_dir / "assets_3d"
+        template_rel = _rel(template_blend)
+        written = []
+        for meta, raw_scene in zip(shotlist_scenes, scenes):
+            idx = int(raw_scene["scene_index"])
+            payload = {
+                "shot_id": meta["shot_id"],
+                "fps": fps,
+                "frame_start": 1,
+                "frame_end": meta["frames"],
+                "global_frame_start": meta["frame_start"],
+                "global_frame_end": meta["frame_end"],
+                "frames": meta["frames"],
+                "duration_sec": meta["duration_sec"],
+                "on_screen_text": meta["on_screen_text"],
+                "voiceover_text": meta["voiceover_text"],
+                "visual_prompt": raw_scene.get("visual_prompt", ""),
+                "camera_or_transition": raw_scene.get("camera_or_transition", ""),
+                "template_blend": template_rel,
+                "primary_asset": _rel(primary_asset) if primary_asset else None,
+                "primary_asset_meta": _rel(Path(str(primary_asset) + ".meta.json")) if primary_asset else None,
+                "look_reference": _rel(reference) if reference else None,
+                "output_blend": _rel(shots_dir / f"shot_{idx:02d}.blend"),
+                "preview_png": _rel(shots_dir / f"shot_{idx:02d}.png"),
+                "output_mp4": _rel(assets_3d_dir / f"scene_{idx:02d}.mp4"),
+                "word_timings": _local_word_timings(raw_scene, fps, meta["frames"]),
+            }
+            shot_path = shots_dir / f"shot_{idx:02d}.json"
+            shot_path.write_text(
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n",
+                encoding="utf-8")
+            written.append(shot_path)
+        return {"shotlist": shotlist, "shots": written, "all_shots": True}
+
+    # --- shot_01.json: paquete ultra-compacto para Escena 1 (comportamiento original) ---
     first = shotlist_scenes[0]
     raw_scene = scenes[0]
     shot_01 = {
@@ -137,10 +229,7 @@ def build(timing_manifest: Path, template_blend: Path, models_dir: Path,
         "look_reference": shotlist["look_reference"],
         "output_blend": _norm(output_dir / "shot_01.blend"),
         "preview_png": _norm(output_dir / "shot_01.png"),
-        "word_timings": [
-            {"word": w["word"], "start_sec": w["start_sec"], "end_sec": w["end_sec"]}
-            for w in raw_scene.get("word_timings", [])
-        ],
+        "word_timings": _full_word_timings(raw_scene),
     }
     (output_dir / "shot_01.json").write_text(
         json.dumps(shot_01, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
@@ -148,32 +237,41 @@ def build(timing_manifest: Path, template_blend: Path, models_dir: Path,
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(description="Genera shotlist.json y shot_01.json desde timing_manifest.json")
+    p = argparse.ArgumentParser(description="Genera shotlist.json y shot_XX.json desde timing_manifest.json")
     p.add_argument("--timing-manifest", required=True, help="ruta a runs/<run_id>/timing_manifest.json")
-    p.add_argument("--template-blend", default=str(PROJECT_ROOT / "assets" / "3d" / "templates" / "short_template.blend"))
+    p.add_argument("--template-blend", default=str(PROJECT_ROOT / "assets" / "3d" / "templates" / "short_template.blend"),
+                   help="blend plantilla (por defecto short_template.blend; usa spino_hero_master.blend para el master)")
     p.add_argument("--models-dir", default=str(PROJECT_ROOT / "assets" / "3d" / "models"))
     p.add_argument("--references-dir", default=str(PROJECT_ROOT / "assets" / "3d" / "references"))
     p.add_argument("--output-dir", default=None, help="por defecto, la carpeta del run del manifiesto")
+    p.add_argument("--all-shots", action="store_true",
+                   help="genera un shot_XX.json por escena en <output-dir>/shots/ apuntando al template-blend")
     return p.parse_args(argv)
 
 
 def main(argv=None) -> int:
     args = parse_args(argv)
-    tm = Path(args.timing_manifest).expanduser().resolve()
+    tm = _resolve(args.timing_manifest)
     if not tm.is_file():
         print(f"ERROR: no existe timing_manifest: {tm}", file=sys.stderr)
         return 2
-    out = Path(args.output_dir).expanduser().resolve() if args.output_dir else None
+    out = _resolve(args.output_dir) if args.output_dir else None
     res = build(
         tm,
-        Path(args.template_blend).expanduser(),
-        Path(args.models_dir).expanduser(),
-        Path(args.references_dir).expanduser(),
+        _resolve(args.template_blend),
+        _resolve(args.models_dir),
+        _resolve(args.references_dir),
         out,
+        all_shots=bool(args.all_shots),
     )
     out_dir = out or tm.parent
     print(f"[ok] {out_dir / 'shotlist.json'} ({len(res['shotlist']['shots'])} shots)")
-    print(f"[ok] {out_dir / 'shot_01.json'} ({len(res['shot_01']['word_timings'])} words)")
+    if args.all_shots:
+        for shot_path in res["shots"]:
+            payload = json.loads(shot_path.read_text(encoding="utf-8"))
+            print(f"[ok] {shot_path} (frames={payload['frames']}, {len(payload['word_timings'])} words)")
+    else:
+        print(f"[ok] {out_dir / 'shot_01.json'} ({len(res['shot_01']['word_timings'])} words)")
     return 0
 
 
