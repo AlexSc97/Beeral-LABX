@@ -18,12 +18,18 @@ Cadena de montaje:
    al audio, o tarjeta oscura de previsualizacion). Los clips de material REAL (imagenes/video via
    `--assets-dir`) llevan una viñeta sutil (`vignette=PI/5`) que oscurece los bordes para asegurar
    contraste del titulo y los subtitulos; las tarjetas placeholder no la necesitan (ya son oscuras).
-5. Mezcla el audio maestro (opcional `--bgm` en loop con fade-out), lo normaliza (loudnorm, -14 LUFS),
-   quema los subtitulos y exporta a runs/<run_id>/output/{<script_id>.mp4, <script_id>.ass,
-   master.wav} + runs/<run_id>/render_summary.json.
+5. Mezcla el audio maestro (opcional `--bgm`: cama musical con loop suave por crossfade, fade-in
+   0.8s, fade-out 2.5s al final, balance ~-18 dB bajo la voz y limitador blando), lo normaliza
+   (loudnorm, -14 LUFS), quema los subtitulos y exporta a runs/<run_id>/output/{<script_id>.mp4,
+   <script_id>.ass, master.wav} + runs/<run_id>/render_summary.json.
 6. Con `--export-timing-only` se salta los clips de video y solo genera audio por escena + audio
    maestro normalizado + .ass, exportando runs/<run_id>/timing_manifest.json para Blender/Remotion.
-7. Los intermedios viven en data/tmp_media/<script_id>/ y se borran SIEMPRE (try/finally).
+7. Con `--reuse-run <run_dir>` no se sintetiza voz ni se crea un run_id nuevo: se reutilizan
+   `timing_manifest.json`, `output/master.wav` y el `.ass` de ese run (timestamps intactos), se
+   toman los `scene_NN.mp4` de `--assets-dir` (por defecto `<run_dir>/assets_3d`) en el orden exacto
+   del manifiesto y se exporta `<run_dir>/output/<--output-name|script_id.mp4>`. El `--bgm` opcional
+   se mezcla sobre el master reutilizado SIN volver a normalizar (ya estaba a -14 LUFS).
+8. Los intermedios viven en data/tmp_media/<script_id>/ y se borran SIEMPRE (try/finally).
 
 Uso:
     .venv/bin/python scripts/assemble_short.py --script runs/script_.../scripts/x.json \
@@ -33,7 +39,9 @@ Uso:
     .venv/bin/python scripts/assemble_short.py --script ... --export-timing-only \
         --top-title "MI TITULAR"
     .venv/bin/python scripts/assemble_short.py --script ... --assets-dir ... --bgm musica.mp3 \
-        --bgm-volume-db -24
+        --bgm-volume-db -18
+    .venv/bin/python scripts/assemble_short.py --reuse-run runs/render_XXXX \
+        --bgm assets/audio/tema.mp3 --output-name mi_short_bgm.mp4
 """
 from __future__ import annotations
 
@@ -89,8 +97,19 @@ SENTENCE_MATCH_LOOKAHEAD = 12
 SUBTITLE_MAX_SPAN_SEC = 1.4
 SUBTITLE_MIN_WORD_SEC = 0.01
 TICKS_PER_SECOND = 10_000_000        # WordBoundary.offset/duration de edge-tts: ticks de 100ns
-BGM_FADE_OUT_SEC = 1.0
-DEFAULT_BGM_VOLUME_DB = -24.0
+# --- Mezcla de BGM (cama musical cinematografica bajo la voz) ---------------------------------
+# La cama entra con fade-in suave, sale con fade-out largo al final del video y, si la pista es
+# mas corta que el video, se extiende por loop con un crossfade breve (nunca un corte seco).
+BGM_FADE_IN_SEC = 0.8
+BGM_FADE_OUT_SEC = 2.5
+BGM_LOOP_CROSSFADE_SEC = 0.75
+BGM_MAX_LOOPS = 64
+# Red de seguridad de picos: la pista BGM real ya viene con clipping (max 0.0 dB), asi que la
+# mezcla nunca sale del filtro sin un limitador blando despues de loudnorm.
+BGM_LIMITER = "alimiter=limit=-1dB"
+# Atenuacion de la cama respecto a la voz. Con `amix=normalize=0` este valor ES el balance real
+# voz/BGM (antes se mezclaba con normalize=1, que halagaba -6 dB la voz y disfrazaba el ajuste).
+DEFAULT_BGM_VOLUME_DB = -18.0
 # Fuentes candidatas (familia ASS + archivos). drawtext y libass necesitan una fuente real:
 # en Windows no hay fontconfig y drawtext CRASHEA sin `fontfile=`.
 ASS_FONT_CANDIDATES = (
@@ -517,13 +536,80 @@ def make_silent_scene(dst: Path, duration_sec: float) -> None:
               "-c:a", "pcm_s16le", str(dst)])
 
 
+def bgm_loop_count(bgm_sec: float, total_sec: float,
+                   crossfade: float = BGM_LOOP_CROSSFADE_SEC) -> int:
+    """Cuantas copias de la pista BGM cubren `total_sec` con crossfades de `crossfade` segundos.
+
+    Cada copia extra aporta `bgm_sec - crossfade` (el solape del acrossfade se consume dos veces),
+    asi que se crece hasta que `n * bgm_sec - (n - 1) * crossfade >= total_sec`.
+    """
+    if bgm_sec <= 0:
+        raise ToolError(f"duracion de BGM invalida: {bgm_sec}")
+    if crossfade < 0:
+        raise ToolError(f"crossfade invalido: {crossfade}")
+    n = 1
+    while n * bgm_sec - (n - 1) * crossfade < total_sec and n < BGM_MAX_LOOPS:
+        n += 1
+    return n
+
+
+def bgm_mix_filtergraph(total_sec: float, bgm_sec: float, bgm_volume_db: float, *,
+                        fade_in: float = BGM_FADE_IN_SEC,
+                        fade_out: float = BGM_FADE_OUT_SEC,
+                        crossfade: float = BGM_LOOP_CROSSFADE_SEC,
+                        apply_loudnorm: bool = True) -> str:
+    """Filtergraph voz(0) + BGM(1) -> [mix] con loop suave, fades y balance cinematografico.
+
+    - Si la pista BGM es mas corta que el video, se extiende con `acrossfade` (loop sin corte seco)
+      y se recorta determinista a `total_sec`.
+    - `volume=<db>dB` fija el balance respecto a la voz; `amix=normalize=0` NO atenua la voz, asi
+      que el valor de `bgm_volume_db` es la relacion real (aprox. -18 dB = cama calida bajo voz).
+    - `afade=t=in` (0.8 s) y `afade=t=out` (2.5 s hasta el final) evitan entradas/salidas bruscas.
+    - `alimiter` cierra la cadena para que ningun pico quede por encima de -1 dB.
+    - `loudnorm` se omite cuando la voz ya viene normalizada (modo --reuse-run): normalizar dos
+      veces un master ya a -14 LUFS solo cambia la senal sin ganar nada.
+    """
+    total = max(0.05, float(total_sec))
+    fi = min(max(0.0, fade_in), total)
+    fo = min(max(0.0, fade_out), max(0.0, total - fi))
+    fo_start = max(0.0, total - fo)
+    post = f",{LOUDNORM}" if apply_loudnorm else ""
+    common = ("aformat=sample_rates=48000:channel_layouts=mono,"
+              "atrim=0:{length:.3f},asetpts=N/SR/TB")
+
+    if bgm_sec >= total:
+        chain = f"[1:a]{common.format(length=total)}[bgbed];"
+    else:
+        n = bgm_loop_count(bgm_sec, total, crossfade)
+        parts = [f"[1:a]asplit={n}" + "".join(f"[bgcopy{k}]" for k in range(n)) + ";"]
+        for k in range(n):
+            parts.append(f"[bgcopy{k}]{common.format(length=bgm_sec)}[loop{k}];")
+        prev = "loop0"
+        for k in range(1, n):
+            label = f"joined{k}"
+            parts.append(f"[{prev}][loop{k}]acrossfade=d={crossfade:.3f}:c1=tri:c2=tri[{label}];")
+            prev = label
+        parts.append(f"[{prev}]{common.format(length=total)}[bgbed];")
+        chain = "".join(parts)
+
+    return (
+        f"{chain}"
+        f"[bgbed]volume={float(bgm_volume_db):.1f}dB,"
+        f"afade=t=in:st=0:d={fi:.3f},afade=t=out:st={fo_start:.3f}:d={fo:.3f}[bgmix];"
+        f"[0:a][bgmix]amix=inputs=2:duration=first:normalize=0{post},{BGM_LIMITER}[mix]"
+    )
+
+
 def build_master_audio(voice_master: Path, dst: Path, *, bgm: Path | None = None,
                        bgm_volume_db: float = DEFAULT_BGM_VOLUME_DB,
-                       duration_sec: float | None = None) -> list[str]:
-    """Mezcla la musica de fondo opcional (en loop, con fade-out) y normaliza a -14 LUFS.
+                       duration_sec: float | None = None,
+                       apply_loudnorm: bool = True,
+                       bgm_duration_sec: float | None = None) -> list[str]:
+    """Mezcla la musica de fondo opcional bajo la voz y normaliza a -14 LUFS (una sola vez).
 
-    El BGM entra en loop bajo la voz, atenuado `bgm_volume_db`, con `afade=t=out` en el ultimo
-    segundo, y la mezcla se normaliza con loudnorm en el mismo filtergraph.
+    Sin `--bgm` el audio maestro solo pasa por loudnorm. Con `--bgm` la cama entra en loop suave
+    con fade-in/out y balance `bgm_volume_db` (ver `bgm_mix_filtergraph`); `apply_loudnorm=False`
+    se usa en `--reuse-run`, donde el master reutilizado ya esta normalizado.
     """
     if bgm is None:
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -531,15 +617,13 @@ def build_master_audio(voice_master: Path, dst: Path, *, bgm: Path | None = None
                "-af", LOUDNORM, "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "1", str(dst)]
     else:
         total = float(duration_sec if duration_sec is not None else _ffprobe_duration(voice_master))
-        fade_start = max(0.0, total - BGM_FADE_OUT_SEC)
-        filtergraph = (
-            f"[1:a]volume={bgm_volume_db}dB,"
-            f"afade=t=out:st={fade_start:.3f}:d={BGM_FADE_OUT_SEC:.3f}[bg];"
-            f"[0:a][bg]amix=inputs=2:duration=first:dropout_transition=0,{LOUDNORM}[mix]"
-        )
+        bgm_sec = float(bgm_duration_sec if bgm_duration_sec is not None
+                        else _ffprobe_duration(bgm))
+        filtergraph = bgm_mix_filtergraph(total, bgm_sec, bgm_volume_db,
+                                          apply_loudnorm=apply_loudnorm)
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                "-i", str(voice_master),
-               "-stream_loop", "-1", "-i", str(bgm),
+               "-i", str(bgm),
                "-filter_complex", filtergraph, "-map", "[mix]",
                "-t", f"{total:.3f}", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "1", str(dst)]
     _run_cmd(cmd)
@@ -622,9 +706,17 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(
         description="Ensambla un script_storyboard.json en MP4 vertical 1080x1920 (Short) con edge-tts + "
                     "faster-whisper + ffmpeg, todo local.")
-    p.add_argument("--script", required=True, help="ruta a un script_storyboard.json valido")
+    p.add_argument("--script", default=None,
+                   help="ruta a un script_storyboard.json valido (no hace falta con --reuse-run)")
     p.add_argument("--assets-dir", default=None,
-                   help="carpeta con scene_01.(png|jpg|jpeg|webp|mp4) ... scene_NN.*")
+                   help="carpeta con scene_01.(png|jpg|jpeg|webp|mp4) ... scene_NN.* "
+                        "(con --reuse-run por defecto <run_dir>/assets_3d)")
+    p.add_argument("--reuse-run", default=None,
+                   help="ruta a runs/render_XXXX ya renderizado: reutiliza output/master.wav, el .ass "
+                        "y timing_manifest.json SIN invocar Edge TTS ni crear un run_id nuevo")
+    p.add_argument("--output-name", default=None,
+                   help="nombre del mp4 dentro de <run_dir>/output (por defecto <script_id>.mp4): "
+                        "permite no sobrescribir renders previos")
     p.add_argument("--placeholder-visuals", action="store_true",
                    help="sin --assets-dir: genera tarjetas oscuras 1080x1920 con scene_index y on_screen_text")
     p.add_argument("--voice", default="es-MX-JorgeNeural", help="voz de edge-tts (default es-MX-JorgeNeural)")
@@ -739,7 +831,249 @@ def build_timing_manifest(script: dict, scene_rows: list[dict], scene_words: lis
     }
 
 
+# ------------------------------------------------------------------------------- reuse-run
+# Ensamblado desde un run YA renderizado: se reutilizan timing_manifest.json, output/master.wav y
+# el .ass existente. No se llama a Edge TTS, no se recalcula ningun timestamp y no se crea un
+# run_id nuevo: solo se construyen los clips desde --assets-dir y se quema el .ass reutilizado.
+def resolve_run_dir(value, root: Path) -> Path:
+    """Ruta del run reutilizado; si es relativa se interpreta respecto de la raiz del proyecto."""
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = Path(root) / path
+    return path.resolve()
+
+
+def load_reuse_manifest(run_dir: Path) -> dict:
+    """Lee y valida (minimamente) el timing_manifest.json de un run previo."""
+    manifest_path = Path(run_dir) / "timing_manifest.json"
+    if not manifest_path.is_file():
+        raise ConfigError(f"--reuse-run no tiene timing_manifest.json: {manifest_path}")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        raise ConfigError(f"timing_manifest.json invalido en {run_dir}: {e}") from e
+    if not isinstance(manifest, dict) or not manifest.get("scenes"):
+        raise ConfigError(f"timing_manifest.json sin escenas utilizables en {run_dir}")
+    return manifest
+
+
+def reuse_scene_rows(manifest: dict) -> list[dict]:
+    """Filas de escena del manifiesto en su orden exacto (start/end son la fuente de la verdad)."""
+    rows = []
+    for scene in manifest["scenes"]:
+        idx = int(scene["scene_index"])
+        start = float(scene["start_sec"])
+        end = float(scene["end_sec"])
+        rows.append({
+            "scene_index": idx,
+            "start_sec": start,
+            "end_sec": end,
+            "duration_sec": round(end - start, 3),
+            "frames": int(scene.get("frames") or round((end - start) * FPS)),
+            "expected_asset_filename": str(scene.get("expected_asset_filename")
+                                           or _expected_asset_filename(idx)),
+        })
+    rows.sort(key=lambda r: r["scene_index"])
+    return rows
+
+
+def manifest_artifact(manifest: dict, key: str, run_dir: Path, root: Path,
+                      fallback: Path, label: str) -> Path:
+    """Resuelve un artefacto del run previo (master.wav/.ass) desde el manifiesto o por defecto."""
+    candidates: list[Path] = []
+    rel = manifest.get(key)
+    if rel:
+        path = Path(str(rel))
+        candidates.append(path if path.is_absolute() else Path(root) / path)
+    candidates.append(fallback)
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    raise ConfigError(f"--reuse-run no encuentra {label}; se probo: "
+                      + ", ".join(str(c) for c in candidates))
+
+
+def single_ass_in(run_dir: Path, script_id: str) -> Path:
+    """Ultimo recurso para el .ass: el unico .ass del output/ del run."""
+    out_dir = Path(run_dir) / "output"
+    hits = sorted(out_dir.glob("*.ass")) if out_dir.is_dir() else []
+    if not hits:
+        raise ConfigError(f"--reuse-run no encuentra ningun .ass en {out_dir}")
+    if len(hits) > 1:
+        named = out_dir / f"{script_id}.ass"
+        if named.is_file():
+            return named.resolve()
+        raise ConfigError(f"--reuse-run: hay {len(hits)} .ass en {out_dir} y el manifiesto no dice "
+                          f"cual usar: {', '.join(h.name for h in hits)}")
+    return hits[0].resolve()
+
+
+def resolve_reuse_assets(assets_dir: Path, rows: list[dict]) -> tuple[dict[int, Path], list[int]]:
+    """Activos por escena respetando el orden del manifiesto y su `expected_asset_filename`."""
+    found: dict[int, Path] = {}
+    missing: list[int] = []
+    for row in rows:
+        idx = row["scene_index"]
+        expected = assets_dir / row["expected_asset_filename"]
+        cands = [expected] + [p for p in scene_asset_candidates(assets_dir, idx) if p != expected]
+        hit = next((p for p in cands if p.is_file()), None)
+        if hit is None:
+            missing.append(idx)
+        else:
+            found[idx] = hit
+    return found, missing
+
+
+def _relative_to_root(path: Path, root: Path) -> str:
+    try:
+        return str(Path(path).resolve().relative_to(Path(root).resolve()))
+    except ValueError:
+        return str(Path(path).resolve())
+
+
+def run_reuse(args, *, root: Path = PROJECT_ROOT) -> int:
+    """Ensambla reutilizando audio/.ass/manifiesto de un run previo (sin Edge TTS)."""
+    root = Path(root)
+    run_dir = resolve_run_dir(args.reuse_run, root)
+    if not run_dir.is_dir():
+        print(f"ERROR de configuracion: --reuse-run no existe o no es carpeta: {run_dir}",
+              file=sys.stderr)
+        return EXIT_CONFIG
+    try:
+        manifest = load_reuse_manifest(run_dir)
+        script_id = str(manifest.get("script_id") or "short")
+        total = float(manifest["total_duration_sec"])
+        rows = reuse_scene_rows(manifest)
+
+        bgm: Path | None = None
+        if args.bgm:
+            bgm = Path(args.bgm).resolve()
+            if not bgm.is_file():
+                raise ConfigError(f"--bgm no existe o no es un archivo: {args.bgm}")
+            if float(args.bgm_volume_db) > 0:
+                raise ConfigError("--bgm-volume-db debe ser <= 0 (es atenuacion respecto a la voz): "
+                                  f"{args.bgm_volume_db}")
+
+        voice = manifest_artifact(manifest, "master_audio_path", run_dir, root,
+                                  run_dir / "output" / "master.wav", "output/master.wav")
+        try:
+            ass_src = manifest_artifact(manifest, "ass_path", run_dir, root,
+                                        run_dir / "output" / f"{script_id}.ass", "el .ass")
+        except ConfigError:
+            ass_src = single_ass_in(run_dir, script_id)
+
+        if args.assets_dir:
+            assets_dir = Path(args.assets_dir).expanduser()
+            assets_dir = assets_dir if assets_dir.is_absolute() else (Path.cwd() / assets_dir)
+            assets_dir = assets_dir.resolve()
+        else:
+            assets_dir = run_dir / "assets_3d"
+        if not assets_dir.is_dir():
+            raise ConfigError(f"--reuse-run: la carpeta de activos no existe: {assets_dir}")
+
+        assets, missing = resolve_reuse_assets(assets_dir, rows)
+        if missing:
+            wanted = ", ".join(f"scene_{i:02d}.*" for i in missing)
+            raise ConfigError(f"faltan activos para {len(missing)} escena(s): "
+                              f"{', '.join(str(i) for i in missing)} (esperado {wanted} "
+                              f"en {assets_dir})")
+
+        output_name = str(args.output_name or f"{script_id}.mp4")
+        if Path(output_name).name != output_name or not output_name.lower().endswith(".mp4"):
+            raise ConfigError("--output-name debe ser un nombre de archivo .mp4 sin carpetas: "
+                              f"{output_name!r}")
+
+        if args.dry_run:
+            print(f"[dry-run] modo=reuse-run run_dir={run_dir}")
+            print(f"[dry-run] script_id={script_id} escenas={len(rows)} "
+                  f"duracion_manifiesto={total:.3f}s")
+            print(f"[dry-run] reutiliza master={voice}")
+            print(f"[dry-run] reutiliza ass={ass_src} (timestamps intactos)")
+            print(f"[dry-run] assets_dir={assets_dir} activos={len(assets)}/{len(rows)}")
+            print(f"[dry-run] bgm={bgm or '(ninguno)'} "
+                  f"bgm_volume_db={float(args.bgm_volume_db) if bgm else None}")
+            print(f"[dry-run] salida planificada: {run_dir / 'output' / output_name}")
+            print(f"[dry-run] edge-tts: NO se invoca; run_id nuevo: NO")
+            return 0
+
+        out_dir = run_dir / "output"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        mp4_out = out_dir / output_name
+        tmp = root / "data" / "tmp_media" / f"reuse_{script_id}"
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True, exist_ok=True)
+        master_cmd: list[str] | None = None
+        try:
+            shutil.copyfile(ass_src, tmp / "subs.ass")
+            audio_path = tmp / "master_norm.wav"
+            if bgm is None:
+                shutil.copyfile(voice, audio_path)
+            else:
+                master_cmd = build_master_audio(voice, audio_path, bgm=bgm,
+                                                bgm_volume_db=float(args.bgm_volume_db),
+                                                duration_sec=total, apply_loudnorm=False)
+
+            clips: list[Path] = []
+            for row in rows:
+                idx = row["scene_index"]
+                dur = float(row["duration_sec"])
+                asset = assets[idx]
+                clip = tmp / f"clip_{idx:02d}.mp4"
+                if asset.suffix.lower() in VIDEO_EXTS:
+                    build_video_clip(asset, dur, clip)
+                else:
+                    build_image_clip(asset, dur, clip, zoom_in=(idx % 2 == 1))
+                clips.append(clip)
+
+            concat_video(clips, tmp / "concat.mp4", tmp / "video_list.txt")
+            final_cmd = burn_and_mux(tmp / "concat.mp4", audio_path, "subs.ass", mp4_out, cwd=tmp)
+
+            total_video = _ffprobe_duration(mp4_out)
+            summary = {
+                "mode": "reuse-run",
+                "run_dir": str(run_dir),
+                "script_id": script_id,
+                "captured_at": utc_iso(datetime.now(timezone.utc)),
+                "edge_tts_invoked": False,
+                "new_run_id": None,
+                "reused": {"timing_manifest": str(run_dir / "timing_manifest.json"),
+                           "master_wav": str(voice), "ass": str(ass_src)},
+                "assets_dir": str(assets_dir),
+                "bgm": str(bgm) if bgm else None,
+                "bgm_volume_db": float(args.bgm_volume_db) if bgm else None,
+                "bgm_loudnorm": False if bgm else None,
+                "output_name": output_name,
+                "scene_count": len(rows),
+                "manifest_duration_sec": round(total, 3),
+                "total_duration_sec": round(total_video, 3),
+                "scenes": rows,
+                "output_mp4": _relative_to_root(mp4_out, root),
+                "mp4_size_bytes": mp4_out.stat().st_size,
+                "commands": {"final_ffmpeg": shlex.join([str(c) for c in final_cmd]),
+                             "audio_master": (shlex.join([str(c) for c in master_cmd])
+                                              if master_cmd else None),
+                             "cwd": str(tmp)},
+            }
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        summary_path = run_dir / "reuse_summary.json"
+        summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+                                encoding="utf-8")
+        print(f"[ok] {mp4_out} ({summary['mp4_size_bytes']} bytes, "
+              f"{summary['total_duration_sec']}s, sin Edge TTS)")
+        print(f"[ok] {summary_path}")
+        return 0
+    except ConfigError as e:
+        print(f"ERROR de configuracion: {e}", file=sys.stderr)
+        return EXIT_CONFIG
+
+
 def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT_ROOT) -> int:
+    # Modo reutilizacion (--reuse-run): ni TTS, ni whisper, ni run_id nuevo (ver run_reuse).
+    if getattr(args, "reuse_run", None):
+        return run_reuse(args, root=root)
     root = Path(root)
     started = now_fn()
     run_id = "render_" + started.strftime("%Y%m%dT%H%M%SZ")
@@ -747,6 +1081,9 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     bgm: Path | None = None
     try:
         validate_rate(args.rate)
+        if not args.script:
+            raise ConfigError("se requiere --script <script_storyboard.json> "
+                              "(o --reuse-run <run_dir> para reutilizar un render previo)")
         script = load_script(Path(args.script))
         validate_script(script, root / SCRIPT_SCHEMA_REL)
         if args.bgm:

@@ -9,11 +9,12 @@ Para cada escena del timing_manifest.json del run:
   * Si aun no existe el .blend -> [PENDING] (no aborta las demas escenas).
 
 Al final imprime una tabla de estado de las 8 escenas y, si --assemble + las 8 estan
-en OK / SKIP validado, ejecuta scripts/assemble_short.py con --assets-dir <run>/assets_3d.
+en OK / SKIP validado, ejecuta scripts/assemble_short.py --reuse-run <run_dir>
+(reutiliza output/master.wav y el .ass del run: no se regenera Edge TTS).
 
 Uso:
-    .venv/Scripts/python.exe scripts/render_run_batch.py --run-dir runs/render_XXXX \\
-        [--only 2,3,4] [--force] [--assemble] [--bgm musica.mp3]
+    .venv/Scripts/python.exe scripts/render_run_batch.py --run-dir runs/render_XXXX \
+        [--only 2,3,4] [--force] [--assemble] [--bgm musica.mp3] [--output-name salida.mp4]
 """
 from __future__ import annotations
 
@@ -95,6 +96,10 @@ def _parse_only(value: str | None) -> set[int] | None:
 
 
 def _discover_script(manifest_script_id: str | None, explicit: str | None) -> Path | None:
+    """Compatibilidad: resolucion del script_storyboard.json (ya no se usa en --assemble).
+
+    Se conserva para consumidores externos del modulo; el ensamblado ahora reutiliza el run.
+    """
     if explicit:
         p = _resolve(explicit)
         return p if p.is_file() else None
@@ -213,20 +218,27 @@ def run_batch(args) -> int:
 
 
 def _run_assemble(run_dir: Path, script_id: str | None, args) -> int:
-    script = _discover_script(script_id, getattr(args, "script", None))
-    if script is None:
-        print("[batch] ERROR: no se encontro el script_storyboard.json para --assemble "
-              "(usa --script <ruta>); se omite el ensamblado.", file=sys.stderr)
-        return 2
+    """--assemble: ensambla REUTILIZANDO el audio/.ass del run (no regenera Edge TTS).
+
+    El timing_manifest.json del run ya trae script_id, duracion y orden de escenas, y su
+    output/master.wav + .ass son la fuente de la verdad del audio: se pasan con --reuse-run para
+    que los timestamps no cambien.
+    """
+    del script_id  # el manifiesto del run ya identifica el guion
     cmd = [
         sys.executable, str(SCRIPTS_DIR / "assemble_short.py"),
-        "--script", str(script),
+        "--reuse-run", str(run_dir),
         "--assets-dir", str(run_dir / "assets_3d"),
     ]
     if args.bgm:
         cmd += ["--bgm", str(_resolve(args.bgm))]
+    if getattr(args, "output_name", None):
+        cmd += ["--output-name", getattr(args, "output_name")]
     if args.top_title:
-        cmd += ["--top-title", args.top_title]
+        print("[batch] --top-title se ignora en --assemble: se reutiliza el .ass del run, que ya "
+              "lleva quemado su titulo.")
+    if getattr(args, "script", None):
+        print("[batch] --script se ignora en --assemble: el script_id sale del timing_manifest.json.")
     print(f"[batch] --assemble: {' '.join(cmd)}")
     return subprocess.run(cmd).returncode
 
@@ -237,10 +249,14 @@ def parse_args(argv=None):
     p.add_argument("--only", default=None, help="lista de escenas a procesar, p. ej. 2,3,4")
     p.add_argument("--force", action="store_true", help="re-renderiza aunque el mp4 ya exista con los frames exactos")
     p.add_argument("--assemble", action="store_true",
-                   help="si las 8 escenas quedan OK/SKIP, ejecuta scripts/assemble_short.py automaticamente")
+                   help="si las 8 escenas quedan OK/SKIP, ejecuta scripts/assemble_short.py "
+                        "--reuse-run <run_dir> automaticamente (reutiliza master.wav y .ass)")
     p.add_argument("--bgm", default=None, help="musica de fondo para el ensamblado (.mp3/.wav)")
-    p.add_argument("--script", default=None, help="script_storyboard.json para --assemble (autodetectado si se omite)")
-    p.add_argument("--top-title", default=None, help="titulo superior para el ensamblado")
+    p.add_argument("--output-name", default=None,
+                   help="nombre del mp4 de salida dentro de <run_dir>/output (evita pisar renders previos)")
+    p.add_argument("--script", default=None,
+                   help="ignorado en --assemble (compatibilidad): el script_id sale del timing_manifest.json")
+    p.add_argument("--top-title", default=None, help="ignorado en --assemble (se reutiliza el .ass del run)")
     p.add_argument("--blender-exe", default=None, help="ruta a blender.exe (autodetectado si se omite)")
     return p.parse_args(argv)
 

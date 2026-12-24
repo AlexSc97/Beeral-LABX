@@ -1,4 +1,5 @@
 """Tests de scripts/assemble_short.py. Cero red (conftest bloquea sockets), edge-tts/faster-whisper/ffmpeg mockeados."""
+import json
 import shutil
 import subprocess
 import sys
@@ -924,7 +925,8 @@ def test_export_timing_only_usa_whisper_si_no_hay_wordboundary(root, monkeypatch
 
 
 # --- acabado de audio: --bgm -------------------------------------------------------------------
-def test_bgm_mezcla_en_loop_con_volume_fade_y_loudnorm(root, monkeypatch):
+def test_bgm_mezcla_bajo_la_voz_con_fades_balance_y_limitador(root, monkeypatch):
+    """Contrato nuevo: cama a -18 dB con amix normalize=0 (balance real), fade-in/out y limitador."""
     import json
     p = write_script(root)
     bgm = root / "musica.mp3"
@@ -941,18 +943,54 @@ def test_bgm_mezcla_en_loop_con_volume_fade_y_loudnorm(root, monkeypatch):
              if c[0][0] == "ffmpeg" and "-filter_complex" in c[0] and "amix" in " ".join(c[0])]
     assert len(mixes) == 1
     cmd = mixes[0]
-    assert "-stream_loop" in cmd and cmd[cmd.index("-stream_loop") + 1] == "-1"
+    # sin -stream_loop: el loop se hace con acrossfade (corte suave) o, si la pista cubre el video,
+    # con un unico atrim; el fake de ffprobe dice 6.0s de BGM para 6.0s de video.
+    assert "-stream_loop" not in cmd
     assert str(bgm.resolve()) in cmd
     fc = cmd[cmd.index("-filter_complex") + 1]
-    assert "volume=-24.0dB" in fc
-    assert "afade=t=out:st=5.000:d=1.000" in fc          # total 6.0s del maestro - 1.0s de fade
-    assert "amix=inputs=2:duration=first" in fc
-    assert "loudnorm=I=-14" in fc
+    assert "atrim=0:6.000" in fc
+    assert "asplit" not in fc and "acrossfade" not in fc
+    assert "volume=-18.0dB" in fc                       # balance real voz/BGM con normalize=0
+    assert "amix=inputs=2:duration=first:normalize=0" in fc   # la voz no se atenua -6 dB
+    assert "afade=t=in:st=0:d=0.800" in fc              # entrada suave
+    assert "afade=t=out:st=3.500:d=2.500" in fc         # total 6.0s - 2.5s de fade-out
+    assert "loudnorm=I=-14" in fc                       # una sola normalizacion, en el master
+    assert asm.BGM_LIMITER == "alimiter=limit=-1dB" and asm.BGM_LIMITER in fc
 
     summary = json.loads((root / "runs" / RUN_ID / "render_summary.json").read_text(encoding="utf-8"))
     assert summary["bgm"] == str(bgm.resolve())
-    assert summary["bgm_volume_db"] == pytest.approx(-24.0)
+    assert summary["bgm_volume_db"] == pytest.approx(-18.0)
     assert (root / "runs" / RUN_ID / "output" / "master.wav").is_file()
+
+
+def test_bgm_loop_con_acrossfade_cuando_la_pista_es_mas_corta():
+    """Si la BGM no cubre el video se extiende por loop con crossfade, nunca con un corte seco."""
+    assert asm.bgm_loop_count(2.0, 6.0) == 5        # 5*2 - 4*0.75 = 7.0s >= 6.0s
+    assert asm.bgm_loop_count(10.0, 6.0) == 1       # la pista ya cubre el video
+    assert asm.BGM_LOOP_CROSSFADE_SEC == 0.75
+
+    fc = asm.bgm_mix_filtergraph(6.0, 2.0, -18.0)
+    assert "[1:a]asplit=5" in fc
+    assert fc.count("acrossfade=d=0.750:c1=tri:c2=tri") == 4   # 5 copias -> 4 crossfades
+    assert "atrim=0:6.000,asetpts=N/SR/TB[bgbed]" in fc        # recorte determinista al total
+    assert "volume=-18.0dB" in fc and asm.BGM_LIMITER in fc
+    assert "loudnorm" in fc
+
+    largo = asm.bgm_mix_filtergraph(6.0, 10.0, -18.0)
+    assert "asplit" not in largo and "acrossfade" not in largo
+    assert largo.count("atrim=0:6.000") == 1
+
+
+def test_bgm_loop_count_rechaza_duracion_invalida():
+    with pytest.raises(asm.ToolError):
+        asm.bgm_loop_count(0.0, 6.0)
+
+
+def test_bgm_sin_renormalizar_en_reuse_run():
+    """En --reuse-run el master ya viene a -14 LUFS: se mezcla sin volver a normalizar."""
+    fc = asm.bgm_mix_filtergraph(6.0, 2.0, -18.0, apply_loudnorm=False)
+    assert "loudnorm" not in fc
+    assert asm.BGM_LIMITER in fc and "normalize=0" in fc
 
 
 def test_bgm_volume_db_personalizado_y_sin_bgm_solo_loudnorm(root, monkeypatch, capsys):
@@ -992,3 +1030,285 @@ def test_bgm_volume_positivo_exit2(root, capsys):
     assert asm.run(args_for(p, ["--placeholder-visuals", "--bgm", str(bgm),
                                 "--bgm-volume-db", "3"]), root=root, now_fn=lambda: T0) == 2
     assert "--bgm-volume-db debe ser <= 0" in capsys.readouterr().err
+
+
+# --- reutilizacion de un run ya renderizado: --reuse-run ---------------------------------------
+REUSE_RUN_ID = "render_20261220T120000Z"
+REUSE_SCRIPT_ID = "si_fueras_animal_test"
+
+
+def build_reuse_run(root, *, scene_count=3, dur=2.0, kind="mp4", script_id=REUSE_SCRIPT_ID,
+                    ass_name=None, master=True):
+    """Materializa un run_dir YA renderizado (manifiesto + master.wav + .ass + assets_3d)."""
+    import json
+    run_dir = root / "runs" / REUSE_RUN_ID
+    (run_dir / "output").mkdir(parents=True, exist_ok=True)
+    (run_dir / "assets_3d").mkdir(parents=True, exist_ok=True)
+    scenes = []
+    cursor = 0.0
+    for i in range(1, scene_count + 1):
+        scenes.append({
+            "scene_index": i,
+            "expected_asset_filename": f"scene_{i:02d}.{kind}",
+            "start_sec": round(cursor, 3),
+            "end_sec": round(cursor + dur, 3),
+            "duration_sec": dur,
+            "frames": int(round(dur * 30)),
+            "voiceover_text": f"escena {i}",
+            "on_screen_text": f"ESCENA {i}",
+        })
+        cursor += dur
+        (run_dir / "assets_3d" / f"scene_{i:02d}.{kind}").write_bytes(b"FAKE")
+    manifest = {
+        "script_id": script_id,
+        "fps": 30,
+        "total_duration_sec": round(cursor, 3),
+        "total_frames": int(round(cursor * 30)),
+        "master_audio_path": f"runs/{REUSE_RUN_ID}/output/master.wav",
+        "ass_path": f"runs/{REUSE_RUN_ID}/output/{ass_name or script_id}.ass",
+        "scenes": scenes,
+    }
+    (run_dir / "timing_manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    if master:
+        (run_dir / "output" / "master.wav").write_bytes(b"WAV")
+    (run_dir / "output" / (ass_name or f"{script_id}.ass")).write_bytes(b"[Script Info]\n")
+    return run_dir, manifest
+
+
+def reuse_args(run_dir, flags=None, **over):
+    argv = ["--reuse-run", str(run_dir)] + (flags or [])
+    for k, v in over.items():
+        if isinstance(v, bool):
+            if v:
+                argv.append(k)
+        else:
+            argv += [k, str(v)]
+    return asm.parse_args(argv)
+
+
+def patch_no_tts(monkeypatch):
+    """Prohibe Edge TTS y whisper: en --reuse-run no deben tocarse."""
+    monkeypatch.setattr(asm, "_tts_synthesize",
+                        lambda *a, **k: pytest.fail("Edge TTS prohibido en --reuse-run"))
+    monkeypatch.setattr(asm, "_whisper_words",
+                        lambda *a, **k: pytest.fail("whisper prohibido en --reuse-run"))
+
+
+def test_parse_args_reuse_run_output_name_y_script_opcional():
+    args = asm.parse_args(["--reuse-run", "runs/render_X", "--output-name", "x_bgm.mp4",
+                           "--bgm", "musica.mp3"])
+    assert args.reuse_run == "runs/render_X"
+    assert args.output_name == "x_bgm.mp4"
+    assert args.script is None          # --script ya no es obligatorio
+    assert args.assets_dir is None
+    assert asm.parse_args(["--script", "s.json"]).reuse_run is None
+
+
+def test_sin_script_ni_reuse_run_exit2(root, capsys):
+    assert asm.run(asm.parse_args([]), root=root, now_fn=lambda: T0) == 2
+    assert "se requiere --script" in capsys.readouterr().err
+    assert not (root / "runs").exists()
+
+
+def test_reuse_run_ensambla_sin_tts_ni_run_id_nuevo(root, monkeypatch, capsys):
+    run_dir, manifest = build_reuse_run(root)
+    calls = []
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd(calls=calls))
+    patch_no_tts(monkeypatch)
+
+    assert asm.run(reuse_args("runs/" + REUSE_RUN_ID), root=root, now_fn=lambda: T0) == 0
+
+    out = run_dir / "output" / f"{REUSE_SCRIPT_ID}.mp4"
+    assert out.is_file()
+    # no se crea un run_id nuevo: runs/ solo contiene el run reutilizado
+    assert [d.name for d in (root / "runs").iterdir()] == [REUSE_RUN_ID]
+    # los intermedios se limpian siempre (el directorio hoja tmp_media/reuse_<id> desaparece)
+    tmp_parent = root / "data" / "tmp_media"
+    assert not tmp_parent.exists() or list(tmp_parent.iterdir()) == []
+
+    # clips en el orden EXACTO del manifiesto y con su duracion declarada
+    clip_cmds = [c[0] for c in calls if c[0][0] == "ffmpeg" and "clip_" in " ".join(c[0])]
+    assert [Path(c[-1]).name for c in clip_cmds] == ["clip_01.mp4", "clip_02.mp4", "clip_03.mp4"]
+    assert [c[c.index("-t") + 1] for c in clip_cmds] == ["2.000", "2.000", "2.000"]
+    # los assets salen de assets_3d del run por defecto
+    for c, idx in zip(clip_cmds, (1, 2, 3)):
+        assert str(run_dir / "assets_3d" / f"scene_{idx:02d}.mp4") in c
+
+    # ni Edge TTS ni loudnorm: el master reutilizado ya venia normalizado y el .ass no se toca
+    assert not any("loudnorm" in " ".join(c[0]) for c in calls)
+    mux = next(c[0] for c in calls if "-movflags" in c[0] and "+faststart" in c[0])
+    assert mux[mux.index("-i") + 1] == "concat.mp4"
+    assert mux[mux.index("-i", mux.index("-i") + 1) + 1] == "master_norm.wav"
+    assert mux[mux.index("-vf") + 1].startswith("ass=subs.ass")
+    assert Path(mux[-1]).name == f"{REUSE_SCRIPT_ID}.mp4"
+
+    summary = json.loads((run_dir / "reuse_summary.json").read_text(encoding="utf-8"))
+    assert summary["mode"] == "reuse-run"
+    assert summary["edge_tts_invoked"] is False
+    assert summary["new_run_id"] is None
+    assert Path(summary["reused"]["master_wav"]).name == "master.wav"
+    assert Path(summary["reused"]["ass"]).name == f"{REUSE_SCRIPT_ID}.ass"
+    assert summary["scene_count"] == 3
+    assert summary["manifest_duration_sec"] == pytest.approx(6.0)
+    assert summary["output_mp4"].endswith(f"{REUSE_SCRIPT_ID}.mp4")
+    assert summary["commands"]["audio_master"] is None       # sin --bgm no hay paso de mezcla
+    assert "sin Edge TTS" in capsys.readouterr().out
+
+
+def test_reuse_run_usa_master_y_ass_del_manifiesto(root, monkeypatch):
+    """Los caminos del manifiesto mandan: si apuntan a otro .ass, se usa ese."""
+    run_dir, _ = build_reuse_run(root, ass_name="otro_nombre.ass")
+    calls = []
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd(calls=calls))
+    patch_no_tts(monkeypatch)
+
+    assert asm.run(reuse_args(run_dir), root=root, now_fn=lambda: T0) == 0
+    summary = json.loads((run_dir / "reuse_summary.json").read_text(encoding="utf-8"))
+    assert Path(summary["reused"]["ass"]).name == "otro_nombre.ass"
+    assert (run_dir / "output" / f"{REUSE_SCRIPT_ID}.mp4").is_file()
+
+
+def test_reuse_run_output_name_no_sobrescribe_el_render_previo(root, monkeypatch):
+    run_dir, _ = build_reuse_run(root)
+    previo = run_dir / "output" / f"{REUSE_SCRIPT_ID}.mp4"
+    previo.write_bytes(b"RENDER_PREVIO")
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd())
+    patch_no_tts(monkeypatch)
+
+    args = reuse_args(run_dir, ["--output-name", "short_bgm.mp4"])
+    assert asm.run(args, root=root, now_fn=lambda: T0) == 0
+    assert previo.read_bytes() == b"RENDER_PREVIO"                  # intacto
+    assert (run_dir / "output" / "short_bgm.mp4").is_file()
+    summary = json.loads((run_dir / "reuse_summary.json").read_text(encoding="utf-8"))
+    assert summary["output_name"] == "short_bgm.mp4"
+
+
+def test_reuse_run_con_bgm_mezcla_sobre_el_master_sin_renormalizar(root, monkeypatch):
+    run_dir, _ = build_reuse_run(root)
+    bgm = root / "tema.mp3"
+    bgm.write_bytes(b"MP3")
+    calls = []
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd(calls=calls))
+    patch_no_tts(monkeypatch)
+
+    args = reuse_args(run_dir, ["--bgm", str(bgm), "--bgm-volume-db", "-18"])
+    assert asm.run(args, root=root, now_fn=lambda: T0) == 0
+
+    mixes = [c[0] for c in calls if "-filter_complex" in c[0] and "amix" in " ".join(c[0])]
+    assert len(mixes) == 1
+    fc = mixes[0][mixes[0].index("-filter_complex") + 1]
+    assert "volume=-18.0dB" in fc and "normalize=0" in fc
+    assert "loudnorm" not in fc                     # NO se renormaliza un master ya a -14 LUFS
+    assert asm.BGM_LIMITER in fc
+    assert "afade=t=out:st=3.500:d=2.500" in fc     # mismo fade-out de 2.5s que el pipeline
+    summary = json.loads((run_dir / "reuse_summary.json").read_text(encoding="utf-8"))
+    assert summary["bgm_loudnorm"] is False
+    assert summary["bgm_volume_db"] == pytest.approx(-18.0)
+    assert "amix" in summary["commands"]["audio_master"]
+
+
+def test_reuse_run_dry_run_no_escribe_nada(root, monkeypatch, capsys):
+    run_dir, _ = build_reuse_run(root)
+    monkeypatch.setattr(asm, "_run_cmd", lambda *a, **k: pytest.fail("ffmpeg prohibido en --dry-run"))
+    patch_no_tts(monkeypatch)
+
+    assert asm.run(reuse_args(run_dir, ["--dry-run"]), root=root, now_fn=lambda: T0) == 0
+    out = capsys.readouterr().out
+    assert "[dry-run] modo=reuse-run" in out
+    assert "edge-tts: NO se invoca" in out
+    assert not (run_dir / "output" / f"{REUSE_SCRIPT_ID}.mp4").exists()
+    assert not (run_dir / "reuse_summary.json").exists()
+    assert not (root / "data").exists()
+
+
+def test_reuse_run_sin_manifiesto_exit2(root, capsys):
+    (root / "runs" / REUSE_RUN_ID).mkdir(parents=True)
+    assert asm.run(reuse_args("runs/" + REUSE_RUN_ID), root=root, now_fn=lambda: T0) == 2
+    assert "no tiene timing_manifest.json" in capsys.readouterr().err
+
+
+def test_reuse_run_inexistente_exit2(root, capsys):
+    assert asm.run(reuse_args("runs/no_existe"), root=root, now_fn=lambda: T0) == 2
+    assert "no existe o no es carpeta" in capsys.readouterr().err
+
+
+def test_reuse_run_sin_master_exit2(root, capsys):
+    build_reuse_run(root, master=False)
+    assert asm.run(reuse_args("runs/" + REUSE_RUN_ID), root=root, now_fn=lambda: T0) == 2
+    assert "no encuentra output/master.wav" in capsys.readouterr().err
+
+
+def test_reuse_run_activos_faltantes_exit2(root, capsys):
+    run_dir, _ = build_reuse_run(root)
+    (run_dir / "assets_3d" / "scene_02.mp4").unlink()
+    assert asm.run(reuse_args(run_dir), root=root, now_fn=lambda: T0) == 2
+    err = capsys.readouterr().err
+    assert "faltan activos para 1 escena(s): 2" in err
+
+
+def test_reuse_run_assets_dir_inexistente_exit2(root, capsys):
+    run_dir, _ = build_reuse_run(root)
+    assert asm.run(reuse_args(run_dir, ["--assets-dir", str(root / "nope")]), root=root,
+                   now_fn=lambda: T0) == 2
+    assert "la carpeta de activos no existe" in capsys.readouterr().err
+
+
+def test_reuse_run_output_name_invalido_exit2(root, capsys):
+    run_dir, _ = build_reuse_run(root)
+    assert asm.run(reuse_args(run_dir, ["--output-name", "../fuera.mp4"]), root=root,
+                   now_fn=lambda: T0) == 2
+    assert "--output-name debe ser un nombre de archivo .mp4" in capsys.readouterr().err
+
+
+def test_reuse_run_acepta_png_como_activo(root, monkeypatch):
+    """Los activos pueden ser imagenes: se construyen con zoompan + vignette igual que el pipeline."""
+    run_dir, _ = build_reuse_run(root, kind="png")
+    calls = []
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd(calls=calls))
+    patch_no_tts(monkeypatch)
+
+    assert asm.run(reuse_args(run_dir), root=root, now_fn=lambda: T0) == 0
+    vfs = [c[0][c[0].index("-vf") + 1] for c in calls
+           if c[0][0] == "ffmpeg" and "clip_" in " ".join(c[0])]
+    assert len(vfs) == 3
+    assert all("zoompan" in v and asm.VIGNETTE_FILTER in v for v in vfs)
+
+
+# --- integracion con el orquestador: render_run_batch.py --assemble ----------------------------
+def test_render_run_batch_assemble_invoca_reuse_run(monkeypatch, tmp_path):
+    import render_run_batch as rrb
+    captured = {}
+
+    def fake_run(cmd, *a, **k):
+        captured["cmd"] = [str(c) for c in cmd]
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(rrb.subprocess, "run", fake_run)
+    run_dir = tmp_path / "runs" / "render_X"
+    run_dir.mkdir(parents=True)
+    args = rrb.parse_args(["--run-dir", str(run_dir), "--assemble", "--bgm", "musica.mp3",
+                           "--output-name", "x_bgm.mp4"])
+
+    assert rrb._run_assemble(run_dir, "si_fueras_animal_test", args) == 0
+    cmd = captured["cmd"]
+    assert cmd[1].endswith("assemble_short.py")
+    assert cmd[cmd.index("--reuse-run") + 1] == str(run_dir)          # sin regenerar Edge TTS
+    assert cmd[cmd.index("--assets-dir") + 1] == str(run_dir / "assets_3d")
+    assert "--script" not in cmd
+    assert cmd[cmd.index("--output-name") + 1] == "x_bgm.mp4"
+    assert "--bgm" in cmd
+
+
+def test_render_run_batch_assemble_ignora_top_title_y_script(monkeypatch, capsys, tmp_path):
+    import render_run_batch as rrb
+    monkeypatch.setattr(rrb.subprocess, "run",
+                        lambda cmd, *a, **k: subprocess.CompletedProcess(cmd, 0))
+    run_dir = tmp_path / "runs" / "render_X"
+    run_dir.mkdir(parents=True)
+    args = rrb.parse_args(["--run-dir", str(run_dir), "--assemble",
+                           "--top-title", "MI TITULAR", "--script", "s.json"])
+    assert rrb._run_assemble(run_dir, None, args) == 0
+    out = capsys.readouterr().out
+    assert "--top-title se ignora" in out
+    assert "--script se ignora" in out
