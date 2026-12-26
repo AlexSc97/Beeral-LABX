@@ -45,6 +45,33 @@ SOURCE = "script-architect/1.0"
 MAX_VERBATIM = 15
 TIMELINE_TOL = 1e-6
 
+# El esquema exige `hypothesis_tested.label` EXACTO con tilde. El LLM a veces lo omite
+# ("[HIPOTESIS]", "[hipotesis]"): se normaliza antes de validar en vez de abortar por un acento.
+HYPOTHESIS_LABEL = "HIPÓTESIS"
+
+# Separadores y acentos que llegan del LLM en el label, normalizados a ASCII mayusculas.
+_ACCENT_TABLE = str.maketrans("ÁÉÍÓÚÜáéíóúü", "AEIOUUaeiouu")
+
+
+def normalize_hypothesis_label(hypothesis_tested):
+    """Devuelve una copia con `label` = [HIPÓTESIS] si el LLM omitió la tilde.
+
+    El contrato del esquema es `const "[HIPÓTESIS]"`; aceptar "[HIPOTESIS]"/"[hipotesis]"
+    (con o sin corchetes) evita abortar por un acento. Si el label no es reconocible se
+    deja intacto y la validación del esquema fallará como antes (no se enmascara basura).
+    """
+    if not isinstance(hypothesis_tested, dict):
+        return hypothesis_tested
+    label = hypothesis_tested.get("label")
+    if not isinstance(label, str):
+        return hypothesis_tested
+    core = label.strip().strip("[]").strip().translate(_ACCENT_TABLE).upper()
+    if core != "HIPOTESIS":
+        return hypothesis_tested
+    normalized = dict(hypothesis_tested)
+    normalized["label"] = f"[{HYPOTHESIS_LABEL}]"
+    return normalized
+
 # USD por 1M tokens (input, output), por proveedor. Precios reales de lista.
 # Nous: tomados de /v1/models (pricing.prompt / pricing.completion).
 MODEL_PRICES_BY_PROVIDER = {
@@ -549,7 +576,7 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     writer_data = writer["data"]
     scenes = writer_data.get("scenes")
     hook_variant = writer_data.get("hook_variant")
-    hypothesis_tested = writer_data.get("hypothesis_tested")
+    hypothesis_tested = normalize_hypothesis_label(writer_data.get("hypothesis_tested"))
     if not hook_variant or not isinstance(hypothesis_tested, dict) or not isinstance(scenes, list):
         print("ERROR: respuesta del guionista incompleta (faltan hook_variant/hypothesis_tested/scenes)",
               file=sys.stderr)

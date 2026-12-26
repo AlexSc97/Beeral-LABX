@@ -1312,3 +1312,36 @@ def test_render_run_batch_assemble_ignora_top_title_y_script(monkeypatch, capsys
     out = capsys.readouterr().out
     assert "--top-title se ignora" in out
     assert "--script se ignora" in out
+
+
+# --- resumen por archivo de salida + rutas POSIX del manifiesto --------------------------------
+def test_reuse_run_guarda_resumen_por_archivo_de_salida(root, monkeypatch):
+    run_dir, _ = build_reuse_run(root)
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd())
+    patch_no_tts(monkeypatch)
+
+    for name in ("uno.mp4", "dos.mp4"):
+        assert asm.run(reuse_args(run_dir, ["--output-name", name]), root=root,
+                       now_fn=lambda: T0) == 0
+
+    uno = json.loads((run_dir / "reuse_summary_uno.json").read_text(encoding="utf-8"))
+    dos = json.loads((run_dir / "reuse_summary_dos.json").read_text(encoding="utf-8"))
+    assert uno["output_name"] == "uno.mp4"
+    assert dos["output_name"] == "dos.mp4"
+    # compatibilidad hacia atras: la copia canonica refleja el ultimo ensamblado
+    legacy = json.loads((run_dir / "reuse_summary.json").read_text(encoding="utf-8"))
+    assert legacy["output_name"] == "dos.mp4"
+
+
+def test_export_timing_only_escribe_rutas_posix(root, monkeypatch):
+    p = write_script(root)
+    monkeypatch.setattr(asm, "_run_cmd", make_fake_run_cmd())
+    monkeypatch.setattr(asm, "_tts_synthesize", fake_tts_boundary())
+    monkeypatch.setattr(asm, "_whisper_words", lambda *a, **k: pytest.fail("whisper no debe llamarse"))
+
+    assert asm.run(args_for(p, ["--export-timing-only"]), root=root, now_fn=lambda: T0) == 0
+    manifest = json.loads((root / "runs" / RUN_ID / "timing_manifest.json").read_text(encoding="utf-8"))
+    assert "\\" not in manifest["master_audio_path"]
+    assert "\\" not in manifest["ass_path"]
+    assert (root / manifest["master_audio_path"]).is_file()
+    assert (root / manifest["ass_path"]).is_file()

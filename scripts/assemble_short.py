@@ -825,8 +825,8 @@ def build_timing_manifest(script: dict, scene_rows: list[dict], scene_words: lis
         "fps": FPS,
         "total_duration_sec": round(cursor, 3),
         "total_frames": total_frames,
-        "master_audio_path": str(Path(master_out).relative_to(root)),
-        "ass_path": str(Path(ass_out).relative_to(root)),
+        "master_audio_path": Path(master_out).relative_to(root).as_posix(),
+        "ass_path": Path(ass_out).relative_to(root).as_posix(),
         "scenes": manifest_scenes,
     }
 
@@ -1058,12 +1058,19 @@ def run_reuse(args, *, root: Path = PROJECT_ROOT) -> int:
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+        summary_text = json.dumps(summary, ensure_ascii=False, indent=2) + "\n"
+        # Resumen POR ARCHIVO DE SALIDA: varios ensamblados del mismo run acumulan MP4 en
+        # output/ sin pisarse el resumen de cada uno.
+        output_stem = Path(output_name).stem
+        per_output_path = run_dir / f"reuse_summary_{output_stem}.json"
+        per_output_path.write_text(summary_text, encoding="utf-8")
+        # Copia canonica para consumidores que ya leian un unico reuse_summary.json.
         summary_path = run_dir / "reuse_summary.json"
-        summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
-                                encoding="utf-8")
+        summary_path.write_text(summary_text, encoding="utf-8")
         print(f"[ok] {mp4_out} ({summary['mp4_size_bytes']} bytes, "
               f"{summary['total_duration_sec']}s, sin Edge TTS)")
-        print(f"[ok] {summary_path}")
+        print(f"[ok] {per_output_path}")
+        print(f"[ok] {summary_path} (copia de compatibilidad)")
         return 0
     except ConfigError as e:
         print(f"ERROR de configuracion: {e}", file=sys.stderr)

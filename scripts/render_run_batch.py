@@ -8,13 +8,14 @@ Para cada escena del timing_manifest.json del run:
     scripts/render_blender_shot.py con el --frames exacto de esa escena -> [OK].
   * Si aun no existe el .blend -> [PENDING] (no aborta las demas escenas).
 
-Al final imprime una tabla de estado de las 8 escenas y, si --assemble + las 8 estan
-en OK / SKIP validado, ejecuta scripts/assemble_short.py --reuse-run <run_dir>
-(reutiliza output/master.wav y el .ass del run: no se regenera Edge TTS).
+Al final imprime una tabla de estado de TODAS las escenas del manifiesto y, si --assemble + todas
+estan en OK / SKIP validado, ejecuta scripts/assemble_short.py --reuse-run <run_dir>
+--assets-dir <assets_dir> (reutiliza output/master.wav y el .ass del run: no se regenera Edge TTS).
 
 Uso:
     .venv/Scripts/python.exe scripts/render_run_batch.py --run-dir runs/render_XXXX \
-        [--only 2,3,4] [--force] [--assemble] [--bgm musica.mp3] [--output-name salida.mp4]
+        [--only 2,3,4] [--force] [--assemble] [--bgm musica.mp3] [--output-name salida.mp4] \
+        [--shots-dir DIR] [--assets-dir DIR]
 """
 from __future__ import annotations
 
@@ -76,9 +77,13 @@ def _load_scenes(run_dir: Path) -> list[dict]:
     return scenes
 
 
-def _find_blend(run_dir: Path, idx: int) -> Path | None:
-    for candidate in (run_dir / "shots" / f"shot_{idx:02d}.blend",
-                      run_dir / f"shot_{idx:02d}.blend"):
+def _find_blend(run_dir: Path, idx: int, shots_dir: Path | None = None) -> Path | None:
+    candidates: list[Path] = []
+    if shots_dir is not None:
+        candidates.append(shots_dir / f"shot_{idx:02d}.blend")
+    candidates += [run_dir / "shots" / f"shot_{idx:02d}.blend",
+                   run_dir / f"shot_{idx:02d}.blend"]
+    for candidate in candidates:
         if candidate.is_file():
             return candidate
     return None
@@ -109,10 +114,10 @@ def _discover_script(manifest_script_id: str | None, explicit: str | None) -> Pa
     return matches[-1] if matches else None
 
 
-def _render_scene(run_dir: Path, idx: int, frames: int, blend: Path,
+def _render_scene(assets_dir: Path, idx: int, frames: int, blend: Path,
                   blender_exe: str | None) -> tuple[str, float, int | None, str]:
     """Renderiza una escena. Devuelve (status, segundos, frames_detectados, detalle)."""
-    output = run_dir / "assets_3d" / f"scene_{idx:02d}.mp4"
+    output = assets_dir / f"scene_{idx:02d}.mp4"
     cmd = [
         sys.executable, str(SCRIPTS_DIR / "render_blender_shot.py"),
         "--blend", str(blend),
@@ -143,7 +148,11 @@ def run_batch(args) -> int:
     manifest = json.loads((run_dir / "timing_manifest.json").read_text(encoding="utf-8"))
     script_id = manifest.get("script_id")
 
+    shots_dir = _resolve(args.shots_dir) if args.shots_dir else (run_dir / "shots")
+    assets_dir = _resolve(args.assets_dir) if args.assets_dir else (run_dir / "assets_3d")
+
     print(f"[batch] run_dir={run_dir}")
+    print(f"[batch] shots_dir={shots_dir} assets_dir={assets_dir}")
     print(f"[batch] escenas en manifiesto: {len(scenes)}"
           + (f" (filtradas por --only={sorted(only)})" if only else ""))
 
@@ -154,7 +163,7 @@ def run_batch(args) -> int:
         if only is not None and idx not in only:
             continue
 
-        output = run_dir / "assets_3d" / f"scene_{idx:02d}.mp4"
+        output = assets_dir / f"scene_{idx:02d}.mp4"
         pro_a = _quiet_probe_frames(output)
         # SKIP: mp4 existente con conteo exacto de frames (salvo --force)
         if not args.force and pro_a == frames:
@@ -163,7 +172,7 @@ def run_batch(args) -> int:
             print(f"[SKIP] escena {idx:02d}: {output.name} ({pro_a} frames OK)")
             continue
 
-        blend = _find_blend(run_dir, idx)
+        blend = _find_blend(run_dir, idx, shots_dir)
         if blend is None:
             results[idx] = {"status": STATUS_PENDING, "frames": None, "expected": frames,
                             "secs": 0.0, "blend": None, "detail": "sin .blend"}
@@ -173,7 +182,7 @@ def run_batch(args) -> int:
         if args.force and pro_a is not None:
             print(f"[batch] escena {idx:02d}: --force, se re-renderiza pese a {output.name}")
         print(f"[batch] escena {idx:02d}: render {blend.name} -> {output.name} ({frames} frames)")
-        status, secs, probed, detail = _render_scene(run_dir, idx, frames, blend, args.blender_exe)
+        status, secs, probed, detail = _render_scene(assets_dir, idx, frames, blend, args.blender_exe)
         results[idx] = {"status": status, "frames": probed, "expected": frames,
                         "secs": secs, "blend": str(blend), "detail": detail}
         print(f"[{status}] escena {idx:02d}: {detail} ({frames} frames, {secs:.2f}s)")
@@ -210,25 +219,28 @@ def run_batch(args) -> int:
         if not all_good:
             print("[batch] --assemble solicitado pero no todas las escenas estan OK/SKIP; se omite.")
         else:
-            rc = _run_assemble(run_dir, script_id, args)
+            rc = _run_assemble(run_dir, script_id, args, assets_dir)
             if rc != 0:
                 return rc
 
     return 1 if fail_count else 0
 
 
-def _run_assemble(run_dir: Path, script_id: str | None, args) -> int:
+def _run_assemble(run_dir: Path, script_id: str | None, args, assets_dir: Path | None = None) -> int:
     """--assemble: ensambla REUTILIZANDO el audio/.ass del run (no regenera Edge TTS).
 
     El timing_manifest.json del run ya trae script_id, duracion y orden de escenas, y su
     output/master.wav + .ass son la fuente de la verdad del audio: se pasan con --reuse-run para
-    que los timestamps no cambien.
+    que los timestamps no cambien. Los clips scene_XX.mp4 se toman de `assets_dir` (por defecto
+    <run_dir>/assets_3d, sobreescribible con --assets-dir).
     """
     del script_id  # el manifiesto del run ya identifica el guion
+    if assets_dir is None:
+        assets_dir = run_dir / "assets_3d"
     cmd = [
         sys.executable, str(SCRIPTS_DIR / "assemble_short.py"),
         "--reuse-run", str(run_dir),
-        "--assets-dir", str(run_dir / "assets_3d"),
+        "--assets-dir", str(assets_dir),
     ]
     if args.bgm:
         cmd += ["--bgm", str(_resolve(args.bgm))]
@@ -249,11 +261,17 @@ def parse_args(argv=None):
     p.add_argument("--only", default=None, help="lista de escenas a procesar, p. ej. 2,3,4")
     p.add_argument("--force", action="store_true", help="re-renderiza aunque el mp4 ya exista con los frames exactos")
     p.add_argument("--assemble", action="store_true",
-                   help="si las 8 escenas quedan OK/SKIP, ejecuta scripts/assemble_short.py "
-                        "--reuse-run <run_dir> automaticamente (reutiliza master.wav y .ass)")
+                   help="si TODAS las escenas del manifiesto quedan OK/SKIP, ejecuta "
+                        "scripts/assemble_short.py --reuse-run <run_dir> --assets-dir <assets_dir> "
+                        "automaticamente (reutiliza master.wav y .ass)")
     p.add_argument("--bgm", default=None, help="musica de fondo para el ensamblado (.mp3/.wav)")
     p.add_argument("--output-name", default=None,
                    help="nombre del mp4 de salida dentro de <run_dir>/output (evita pisar renders previos)")
+    p.add_argument("--shots-dir", default=None,
+                   help="carpeta de los shot_XX.blend (por defecto <run_dir>/shots)")
+    p.add_argument("--assets-dir", default=None,
+                   help="carpeta de salida de los scene_XX.mp4 y de entrada del ensamblado "
+                        "(por defecto <run_dir>/assets_3d)")
     p.add_argument("--script", default=None,
                    help="ignorado en --assemble (compatibilidad): el script_id sale del timing_manifest.json")
     p.add_argument("--top-title", default=None, help="ignorado en --assemble (se reutiliza el .ass del run)")

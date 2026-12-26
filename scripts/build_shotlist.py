@@ -12,7 +12,9 @@ Uso:
         --all-shots --template-blend assets/3d/templates/spino_hero_master.blend
 
 Compatibilidad: sin --all-shots el comportamiento es identico al anterior (escribe
-shotlist.json + shot_01.json con rutas absolutas en la carpeta del run).
+shotlist.json + shot_01.json en la carpeta del run). Todas las rutas que se escriben van
+relativas POSIX a la raiz del proyecto (mueven con el repo); al leer manifiestos previos de
+Windows se normalizan los separadores (barra invertida) a `/`.
 """
 from __future__ import annotations
 
@@ -55,6 +57,11 @@ def _resolve(p: str | Path) -> Path:
     if not path.is_absolute():
         path = PROJECT_ROOT / path
     return path.resolve()
+
+
+def is_shell_template(template_blend: Path) -> bool:
+    """True si la plantilla es el cascaron vacio `short_template.blend` (sin heroe)."""
+    return Path(template_blend).name == "short_template.blend"
 
 
 def _keywords(word_timings: list[dict], max_beats: int = 8) -> list[dict]:
@@ -128,6 +135,11 @@ def build(timing_manifest: Path, template_blend: Path, models_dir: Path,
     run_dir = timing_manifest.parent
     output_dir = output_dir or run_dir
     output_dir.mkdir(parents=True, exist_ok=True)
+    if is_shell_template(template_blend):
+        print(f"[WARN] template_blend={template_blend} es el cascaron vacio (short_template.blend): "
+              "camara, luces, agua y niebla SIN el modelo/personaje. Los shots saldran sin heroe. "
+              "Usa --template-blend assets/3d/templates/spino_hero_master.blend para el master validado.",
+              file=sys.stderr)
     fps = int(manifest.get("fps", 30))
     scenes = manifest["scenes"]
 
@@ -157,15 +169,15 @@ def build(timing_manifest: Path, template_blend: Path, models_dir: Path,
 
     shotlist = {
         "script_id": manifest.get("script_id"),
-        "timing_manifest": _norm(timing_manifest),
+        "timing_manifest": _rel(timing_manifest),
         "fps": fps,
         "total_duration_sec": manifest.get("total_duration_sec"),
         "total_frames": manifest.get("total_frames"),
-        "template_blend": _norm(template_blend),
-        "primary_asset": _norm(primary_asset) if primary_asset else None,
-        "primary_asset_meta": _norm(Path(str(primary_asset) + ".meta.json")) if primary_asset else None,
-        "look_reference": _norm(reference) if reference else None,
-        "master_audio": _norm(PROJECT_ROOT / str(manifest.get("master_audio_path", "")).replace("\\", "/")),
+        "template_blend": _rel(template_blend),
+        "primary_asset": _rel(primary_asset) if primary_asset else None,
+        "primary_asset_meta": _rel(Path(str(primary_asset) + ".meta.json")) if primary_asset else None,
+        "look_reference": _rel(reference) if reference else None,
+        "master_audio": _rel(PROJECT_ROOT / str(manifest.get("master_audio_path", "")).replace("\\", "/")),
         "shots": shotlist_scenes,
     }
     (output_dir / "shotlist.json").write_text(
@@ -227,8 +239,8 @@ def build(timing_manifest: Path, template_blend: Path, models_dir: Path,
         "primary_asset": shotlist["primary_asset"],
         "primary_asset_meta": shotlist["primary_asset_meta"],
         "look_reference": shotlist["look_reference"],
-        "output_blend": _norm(output_dir / "shot_01.blend"),
-        "preview_png": _norm(output_dir / "shot_01.png"),
+        "output_blend": _rel(output_dir / "shot_01.blend"),
+        "preview_png": _rel(output_dir / "shot_01.png"),
         "word_timings": _full_word_timings(raw_scene),
     }
     (output_dir / "shot_01.json").write_text(

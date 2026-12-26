@@ -410,3 +410,40 @@ def test_estimado_writer_usa_multiplicador_alto_vs_bajo(tmp_path, monkeypatch):
                                  gs.estimate_tokens(gs.AUDITOR_SYSTEM_PROMPT) + gs.AUDITOR_INPUT_DRAFT_EST,
                                  gs.AUDITOR_OUTPUT_TOKENS_EST, provider="openrouter")
     assert high_summary["pre_run_estimated_usd"] == pytest.approx(expected_high + auditor_pre)
+
+
+# --- normalizacion de hypothesis_tested.label (tilde del LLM) ---------------------------------
+@pytest.mark.parametrize("label", [
+    "[HIPOTESIS]", "[hipotesis]", "HIPOTESIS", "hipótesis", "[HIPÓTESIS]", " [Hipotesis] ",
+])
+def test_normalizacion_etiqueta_hipotesis(label):
+    out = gs.normalize_hypothesis_label({"label": label, "text": "x"})
+    assert out["label"] == "[HIPÓTESIS]"
+    assert out["text"] == "x"
+
+
+def test_normalizacion_etiqueta_desconocida_se_deja_intacta():
+    original = {"label": "[TEORIA]", "text": "x"}
+    assert gs.normalize_hypothesis_label(original) == original
+
+
+def test_normalizacion_etiqueta_no_es_dict():
+    assert gs.normalize_hypothesis_label(None) is None
+    assert gs.normalize_hypothesis_label({"text": "sin label"}) == {"text": "sin label"}
+
+
+def test_corrida_completa_normaliza_label_sin_tilde(tmp_path, monkeypatch):
+    """Si el LLM devuelve [HIPOTESIS] sin tilde, el run NO aborta y guarda [HIPÓTESIS]."""
+    pc = write_pattern_card(tmp_path, "pc.json", pattern_card())
+    cfg = write_cfg(tmp_path)
+    w = writer_data()
+    w["hypothesis_tested"] = {"label": "[HIPOTESIS]", "text": "Hipotesis sin tilde"}
+    monkeypatch.setattr(gs, "call_llm", make_fake_openrouter(w_data=w))
+    args = build_args(tmp_path, cfg, [pc])
+    assert gs.run(args, root=tmp_path,
+                  env={"OPENROUTER_API_KEY": "k", "MAX_DAILY_USD": "1.0"}) == 0
+
+    rdir = sorted((tmp_path / "runs").iterdir())[-1]
+    final = json.loads(next((rdir / "scripts").glob("*.json")).read_text(encoding="utf-8"))
+    assert final["hypothesis_tested"]["label"] == "[HIPÓTESIS]"
+    assert not list(gs._make_validator(gs.SCRIPT_SCHEMA_PATH).iter_errors(final))
