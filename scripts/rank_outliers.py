@@ -23,6 +23,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import db  # noqa: E402
 from schema_utils import make_format_checker  # noqa: E402
 
+try:  # telemetria de fabrica (opcional): jamas debe romper el pipeline
+    from factory_events import emit_event  # noqa: E402
+except Exception:  # pragma: no cover
+    def emit_event(*a, **k):  # type: ignore[misc]
+        return None
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = PROJECT_ROOT / "schemas" / "outlier_opportunity.json"
 SCHEMA_VERSION = "1.0"
@@ -283,6 +289,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     started = now_fn()
     run_id = "rank_" + started.strftime("%Y%m%dT%H%M%SZ")
     captured_at = utc_iso(started)
+    emit_event("vigia", "rank_outliers", "WORKING", "Ranking determinista de outliers",
+               run_id=run_id, meta={"niche": args.niche})
 
     dbp = db_path or (Path(args.db) if Path(args.db).is_absolute() else root / args.db)
     conn = db.connect(dbp)
@@ -294,6 +302,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         print_table(ranked, args.top)
         print(f"\n[excluidos] total_videos={total_videos} elegibles={len(ranked)} excluidos={excluded}")
         conn.close()
+        emit_event("vigia", "rank_outliers", "DONE", "dry-run: ranking calculado sin escribir",
+                   run_id=run_id, meta={"dry_run": True, "eligible": len(ranked)})
         return 0
 
     # validacion atomica: construir y validar TODO antes de tocar SQLite o runs/
@@ -329,6 +339,9 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     print(f"\n[resumen] total_videos={total_videos} elegibles={len(ranked)} excluidos={excluded}")
     print(f"[salidas] runs/{run_id}/ranking.json, runs/{run_id}/rank_summary.json")
     conn.close()
+    emit_event("vigia", "rank_outliers", "DONE",
+               f"ranking listo: {len(ranked)} elegibles de {total_videos}",
+               run_id=run_id, meta={"eligible": len(ranked), "total_videos": total_videos})
     return 0
 
 

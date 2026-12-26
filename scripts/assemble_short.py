@@ -63,6 +63,12 @@ from jsonschema import Draft202012Validator
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import schema_utils  # noqa: E402
 
+try:  # telemetria de fabrica (opcional): jamas debe romper el pipeline
+    from factory_events import emit_event  # noqa: E402
+except Exception:  # pragma: no cover
+    def emit_event(*a, **k):  # type: ignore[misc]
+        return None
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_SCHEMA_REL = Path("schemas") / "script_storyboard.json"
 
@@ -939,6 +945,7 @@ def run_reuse(args, *, root: Path = PROJECT_ROOT) -> int:
         print(f"ERROR de configuracion: --reuse-run no existe o no es carpeta: {run_dir}",
               file=sys.stderr)
         return EXIT_CONFIG
+    run_id = run_dir.name
     try:
         manifest = load_reuse_manifest(run_dir)
         script_id = str(manifest.get("script_id") or "short")
@@ -994,6 +1001,10 @@ def run_reuse(args, *, root: Path = PROJECT_ROOT) -> int:
                   f"bgm_volume_db={float(args.bgm_volume_db) if bgm else None}")
             print(f"[dry-run] salida planificada: {run_dir / 'output' / output_name}")
             print(f"[dry-run] edge-tts: NO se invoca; run_id nuevo: NO")
+            emit_event("cabina_audio", "assemble_short", "DONE", "reuse-run: audio reutilizado",
+                       run_id=run_id)
+            emit_event("despacho", "assemble_short", "DONE", "reuse-run dry-run",
+                       run_id=run_id)
             return 0
 
         out_dir = run_dir / "output"
@@ -1003,6 +1014,8 @@ def run_reuse(args, *, root: Path = PROJECT_ROOT) -> int:
         if tmp.exists():
             shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True, exist_ok=True)
+        emit_event("cabina_audio", "assemble_short", "DONE", "audio reutilizado (sin Edge TTS)",
+                   run_id=run_id)
         master_cmd: list[str] | None = None
         try:
             shutil.copyfile(ass_src, tmp / "subs.ass")
@@ -1014,6 +1027,8 @@ def run_reuse(args, *, root: Path = PROJECT_ROOT) -> int:
                                                 bgm_volume_db=float(args.bgm_volume_db),
                                                 duration_sec=total, apply_loudnorm=False)
 
+            emit_event("despacho", "assemble_short", "WORKING", "Ensamblando video final (reuse)",
+                       run_id=run_id)
             clips: list[Path] = []
             for row in rows:
                 idx = row["scene_index"]
@@ -1071,6 +1086,9 @@ def run_reuse(args, *, root: Path = PROJECT_ROOT) -> int:
               f"{summary['total_duration_sec']}s, sin Edge TTS)")
         print(f"[ok] {per_output_path}")
         print(f"[ok] {summary_path} (copia de compatibilidad)")
+        emit_event("despacho", "assemble_short", "DONE",
+                   f"short exportado reuse-run ({summary['total_duration_sec']}s)", run_id=run_id,
+                   meta={"mp4_size_bytes": summary["mp4_size_bytes"]})
         return 0
     except ConfigError as e:
         print(f"ERROR de configuracion: {e}", file=sys.stderr)
@@ -1146,6 +1164,10 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     if args.dry_run:
         _print_plan(script, run_id=run_id, assets_mode=assets_mode, assets=assets,
                     args=args, top_title=top_title, root=root)
+        emit_event("cabina_audio", "cabina", "DONE", "dry-run (sin TTS)", run_id=run_id,
+                   meta={"dry_run": True})
+        emit_event("despacho", "assemble_short", "DONE", "dry-run (sin ensamble)", run_id=run_id,
+                   meta={"dry_run": True})
         return 0
 
     out_dir = root / "runs" / run_id / "output"
@@ -1164,8 +1186,12 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         scene_durations: list[float] = []
         cursor = 0.0
         boundary_events = 0
-        for scene in scenes:
+        emit_event("cabina_audio", "assemble_short", "WORKING",
+                   f"TTS edge-tts por escena ({len(scenes)} escenas)", run_id=run_id)
+        for pos, scene in enumerate(scenes, start=1):
             idx = int(scene["scene_index"])
+            emit_event("cabina_audio", "assemble_short", "WORKING", f"Escena {idx:02d}",
+                       run_id=run_id, progress=pos / len(scenes))
             text = str(scene.get("voiceover_text") or "").strip()
             wav = tmp / f"scene_{idx:02d}.wav"
             local_words: list[dict] = []
@@ -1221,6 +1247,9 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         ass_out = out_dir / f"{script_id}.ass"
         ass_out.write_text(ass_text, encoding="utf-8")
         (tmp / "subs.ass").write_text(ass_text, encoding="utf-8")
+        emit_event("cabina_audio", "assemble_short", "DONE",
+                   f"audio maestro + subtitulos ({word_source})", run_id=run_id,
+                   meta={"word_source": word_source, "words": len(words)})
 
         # 3) audio maestro final: BGM opcional en loop con fade-out + loudnorm (-14 LUFS)
         master_norm = tmp / "master_norm.wav"
@@ -1244,7 +1273,9 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
                   f"bloques de subtitulo, {word_source})")
             return 0
 
-        # 4) clips por escena
+        # 4) clips de video por escena (despacho)
+        emit_event("despacho", "assemble_short", "WORKING", "Ensamblando video final",
+                   run_id=run_id)
         clips: list[Path] = []
         for row in scene_rows:
             idx = row["scene_index"]
@@ -1305,7 +1336,14 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         print(f"[ok] {mp4_out} ({summary['mp4_size_bytes']} bytes, {summary['total_duration_sec']}s)")
         print(f"[ok] {ass_out} ({summary['subtitles']['word_blocks']} bloques de subtitulo, {word_source})")
         print(f"[ok] {root / 'runs' / run_id / 'render_summary.json'}")
+        emit_event("despacho", "assemble_short", "DONE",
+                   f"short exportado ({summary['total_duration_sec']}s)", run_id=run_id,
+                   meta={"mp4_size_bytes": summary["mp4_size_bytes"]})
         return 0
+    except Exception:
+        emit_event("despacho", "assemble_short", "ERROR", "fallo en el ensamble final",
+                   run_id=run_id)
+        raise
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

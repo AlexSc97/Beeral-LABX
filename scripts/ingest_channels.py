@@ -27,6 +27,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import db  # noqa: E402
 from schema_utils import make_format_checker  # noqa: E402
 
+try:  # telemetria de fabrica (opcional): jamas debe romper el pipeline
+    from factory_events import emit_event  # noqa: E402
+except Exception:  # pragma: no cover
+    def emit_event(*a, **k):  # type: ignore[misc]
+        return None
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = PROJECT_ROOT / "schemas" / "video_snapshot.json"
 SCHEMA_VERSION = "1.0"
@@ -232,6 +238,9 @@ def run(args, *, ydl_factory=default_ydl_factory, now_fn=lambda: datetime.now(ti
 
     channels = load_active_channels(Path(args.config))
     plan = [(c, normalize_channel_url(c["handle_or_url"])) for c in channels]
+    emit_event("vigia", "ingest_channels", "WORKING",
+               f"Ingesta de snapshots de {len(plan)} canal(es)", run_id=run_id,
+               meta={"max_videos": args.max_videos})
 
     if args.dry_run:
         print(f"[dry-run] run_id={run_id} source={source} max_videos={args.max_videos} sleep_sec={args.sleep_sec}")
@@ -239,6 +248,8 @@ def run(args, *, ydl_factory=default_ydl_factory, now_fn=lambda: datetime.now(ti
         for c, url in plan:
             print(f"  - {c['platform']} {c['handle_or_url']} (nicho={c['niche_tag']}) -> {url}")
         print("[dry-run] sin red, sin SQLite, sin archivos.")
+        emit_event("vigia", "ingest_channels", "DONE", "dry-run (sin red ni archivos)",
+                   run_id=run_id, meta={"dry_run": True})
         return 0
 
     runs_dir = root / "runs" / run_id
@@ -271,7 +282,13 @@ def run(args, *, ydl_factory=default_ydl_factory, now_fn=lambda: datetime.now(ti
         conn.close()
         log.removeHandler(fh); fh.close()
         if aborted:
+            emit_event("vigia", "ingest_channels", "ERROR", f"ingesta abortada: {aborted}",
+                       run_id=run_id, meta={"totals": totals})
             return 2
+        status = "ERROR" if totals["errors"] else "DONE"
+        emit_event("vigia", "ingest_channels", status,
+                   f"ingesta: {totals['inserted']} insertados, {totals['errors']} error(es)",
+                   run_id=run_id, meta={"totals": totals})
         return 1 if totals["errors"] else 0
 
     log.info("inicio %s source=%s canales=%d", run_id, source, len(plan))

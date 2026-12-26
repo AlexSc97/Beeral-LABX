@@ -8,6 +8,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 
 @pytest.fixture(autouse=True)
+def disable_factory_events(monkeypatch):
+    """Silencia la telemetria de fabrica en TODA la suite.
+
+    Sin esto, cualquier script instrumentado que se ejecute dentro de un test
+    (o un emit_event directo) escribiria en el ``runs/factory_live.jsonl`` real
+    del repo y ensuciaria el feed en vivo. Los tests que si prueban la escritura
+    deben limpiar la variable con ``monkeypatch.delenv("BEERAL_DISABLE_EVENTS", raising=False)``
+    y escribir solo bajo ``tmp_path``.
+    """
+    monkeypatch.setenv("BEERAL_DISABLE_EVENTS", "1")
+
+
+@pytest.fixture(autouse=True)
 def no_network(monkeypatch):
     """Cualquier intento de red real hace fallar el test (salvo loopback interno del event loop)."""
     real_connect = socket.socket.connect

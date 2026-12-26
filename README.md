@@ -361,6 +361,23 @@ Tope efectivo = `min(MAX_DAILY_USD, llm_budget.max_daily_usd)` (hoy 1.00 USD). S
 estimado lo supera o no puede estimarse, los scripts abortan con `ConfigError` (exit 2) antes
 de la llamada.
 
+### Fábrica Visual en vivo (telemetría pixel-art)
+
+`ui/factory_ui.html` es una interfaz autocontenida (HTML + CSS + Canvas 2D, sin Node/npm ni
+CDNs) que muestra a los 7 agentes (`vigia`, `cirujano`, `escritor`, `critico`, `cabina_audio`,
+`forja_3d`, `despacho`) trabajando en sus estaciones, alimentada por `runs/factory_live.jsonl`
+vía WebSocket.
+
+```powershell
+.venv\Scripts\python.exe scripts/factory_server.py   # opcional: --host 127.0.0.1 --port 8765
+# abrir http://127.0.0.1:8765  ->  botón "▶ Simular Corrida" (POST /api/simulate)
+```
+
+- `GET /` sirve `ui/factory_ui.html`; `WS /ws` envía `snapshot` inicial + `event`/`reset` incrementales.
+- `▶ Simular Corrida` lanza `scripts/simulate_factory_run.py` (sin red/LLM/Blender, ~18 s a 1x).
+- `↺ Reset` (`POST /api/reset`) vacía solo `runs/factory_live.jsonl`; nunca borra corridas históricas.
+- Click en una estación del plano → último evento del agente + `meta` formateado en el panel lateral.
+
 ### Skills y SOUL
 
 `skills/*/SKILL.md` describen el rol de cada bloque para Hermes; `SOUL.md` define el rol del

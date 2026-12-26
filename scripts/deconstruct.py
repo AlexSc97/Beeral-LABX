@@ -33,6 +33,12 @@ import db  # noqa: E402
 import schema_utils  # noqa: E402
 from llm_client import ConfigError, call_llm, resolve_provider  # noqa: E402
 
+try:  # telemetria de fabrica (opcional): jamas debe romper el pipeline
+    from factory_events import emit_event  # noqa: E402
+except Exception:  # pragma: no cover
+    def emit_event(*a, **k):  # type: ignore[misc]
+        return None
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = PROJECT_ROOT / "schemas" / "pattern_card.json"
 SCHEMA_VERSION = "1.0"
@@ -348,6 +354,9 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     started = now_fn()
     run_id = "deconstruct_" + started.strftime("%Y%m%dT%H%M%SZ")
     captured_at = utc_iso(started)
+    emit_event("cirujano", "deconstruct", "WORKING",
+               f"Deconstruccion multimodal de {args.platform}/{args.video_id}",
+               run_id=run_id, meta={"model": args.model})
 
     dbp = db_path or (Path(args.db) if Path(args.db).is_absolute() else root / args.db)
     conn = db.connect(dbp)
@@ -357,6 +366,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     if row is None:
         conn.close()
         print(f"ERROR: video {args.platform}/{args.video_id} no existe en SQLite", file=sys.stderr)
+        emit_event("cirujano", "deconstruct", "ERROR",
+                   f"video {args.platform}/{args.video_id} no existe en SQLite", run_id=run_id)
         return 2
     duration = row["duration_sec"]
     video_url = row["url"]
@@ -365,6 +376,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     if duration < MIN_DURATION:
         print(f"ERROR: video demasiado corto para extraer keyframes a 0.5s, 1.5s y 3.0s "
               f"(duration_sec={duration})", file=sys.stderr)
+        emit_event("cirujano", "deconstruct", "ERROR",
+                   f"video demasiado corto (duration_sec={duration})", run_id=run_id)
         return 2
 
     if args.dry_run:
@@ -374,6 +387,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         print(f"[dry-run] model={args.model} whisper_model={args.whisper_model}")
         print(f"[dry-run] max_usd={max_usd} estimado={est_usd:.6f} USD (tokens_in~{est_tokens_in}, tokens_out~{OUTPUT_TOKEN_ESTIMATE})")
         print("[dry-run] plan: descargar -> cortes/silencio/transcripcion -> 3 keyframes -> OpenRouter -> pattern_card")
+        emit_event("cirujano", "deconstruct", "DONE", "dry-run (sin descarga ni LLM)",
+                   run_id=run_id, meta={"dry_run": True})
         return 0
 
     tmp_dir = root / "data" / "tmp_media" / args.video_id
@@ -399,6 +414,9 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
             "wpm_first_3s": wpm_first_3s,
             "silence_ratio": silence_ratio,
         }
+        emit_event("cirujano", "deconstruct", "WORKING",
+                   "Transcripcion + keyframes listos", run_id=run_id, progress=0.6,
+                   meta={"keyframes": len(keyframe_paths)})
 
         if args.extract_only:
             runs_dir = root / "runs" / run_id
@@ -415,6 +433,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
             (runs_dir / "extract_report.json").write_text(
                 json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             print(f"[extract-only] reporte en runs/{run_id}/extract_report.json")
+            emit_event("cirujano", "deconstruct", "DONE", "extract-only (sin LLM)",
+                       run_id=run_id, meta={"extract_only": True})
             return 0
 
         # Etapa 2: presupuesto antes de llamar
@@ -423,6 +443,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         est_usd = estimate_usd(args.model, est_tokens_in, OUTPUT_TOKEN_ESTIMATE, prices=load_model_prices(env))
         if est_usd > max_usd:
             print(f"ERROR: costo estimado {est_usd:.6f} USD supera --max-usd {max_usd}", file=sys.stderr)
+            emit_event("cirujano", "deconstruct", "ERROR",
+                       f"presupuesto excedido: {est_usd:.6f} > {max_usd}", run_id=run_id)
             return 2
         provider_cfg = resolve_provider(env, args.provider)
 
@@ -441,6 +463,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         narrative["max_verbatim_words"] = mvw
         if mvw > MAX_VERBATIM:
             print(f"ERROR: max_verbatim_words={mvw} supera {MAX_VERBATIM}: posible plagio", file=sys.stderr)
+            emit_event("cirujano", "deconstruct", "ERROR",
+                       f"posible plagio: max_verbatim_words={mvw} > {MAX_VERBATIM}", run_id=run_id)
             return 2
 
         pattern_card = {
@@ -458,6 +482,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
             validate_record(validator, pattern_card)
         except SchemaValidationError as e:
             print(f"ERROR: pattern_card no valida: {e}", file=sys.stderr)
+            emit_event("cirujano", "deconstruct", "ERROR",
+                       f"pattern_card no valida: {e}", run_id=run_id)
             return 2
 
         runs_dir = root / "runs" / run_id
@@ -471,6 +497,9 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         (runs_dir / "deconstruct_summary.json").write_text(
             json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(f"[ok] pattern_card en runs/{run_id}/pattern_cards/{args.video_id}.json")
+        emit_event("cirujano", "deconstruct", "DONE",
+                   f"pattern_card generado para {args.video_id}", run_id=run_id,
+                   meta={"tokens_in": tokens_in, "tokens_out": tokens_out, "actual_usd": actual_usd})
         return 0
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

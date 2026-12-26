@@ -1,3 +1,5 @@
+annotated-doc==0.0.7
+annotated-types==0.8.0
 anyio==4.16.0
 attrs==26.1.0
 av>=11,<19
@@ -6,6 +8,7 @@ charset-normalizer==3.5.3
 click==8.5.1
 ctranslate2==4.9.4
 edge-tts==7.4.2
+fastapi==0.168.5
 faster-whisper==1.2.1
 filelock==4.7.0
 flatbuffers==26.12.11
@@ -23,11 +26,14 @@ numpy==2.5.5
 onnxruntime==1.32.0
 opencv-python==5.1.0.95
 opencv-python-headless==5.1.0.95
+opentelemetry-api==1.46.2
 packaging==26.4
 pandas==3.1.2
 platformdirs==4.16.0
 pluggy==1.7.0
 protobuf==7.37.1
+pydantic==2.14.4
+pydantic-core==2.50.5
 Pygments==2.21.0
 pytest==9.2.0
 python-dateutil==4.0.0
@@ -37,10 +43,14 @@ referencing==0.37.0
 requests==2.34.2
 rpds-py==2026.9.1
 scenedetect==0.7.4
+starlette==1.11.2
 tokenizers==0.23.3
 tqdm==4.70.2
 truststore==0.10.5
 typing_extensions==4.16.0
+typing-inspection==0.4.5
 tzdata==2026.6
 urllib3==2.8.1
+uvicorn==0.58.0
+websockets==17.4
 yt-dlp==2026.12.12

@@ -32,6 +32,12 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 import render_blender_shot as rbs  # noqa: E402
 
+try:  # telemetria de fabrica (opcional): jamas debe romper el pipeline
+    from factory_events import emit_event  # noqa: E402
+except Exception:  # pragma: no cover
+    def emit_event(*a, **k):  # type: ignore[misc]
+        return None
+
 STATUS_OK = "OK"
 STATUS_SKIP = "SKIP"
 STATUS_PENDING = "PENDING"
@@ -155,11 +161,16 @@ def run_batch(args) -> int:
     print(f"[batch] shots_dir={shots_dir} assets_dir={assets_dir}")
     print(f"[batch] escenas en manifiesto: {len(scenes)}"
           + (f" (filtradas por --only={sorted(only)})" if only else ""))
+    run_id = run_dir.name
+    emit_event("forja_3d", "render_run_batch", "WORKING",
+               f"Render por escena ({len(scenes)} escenas)", run_id=run_id)
 
     results: dict[int, dict] = {}
-    for scene in scenes:
+    for pos, scene in enumerate(scenes, start=1):
         idx = scene["scene_index"]
         frames = scene["frames"]
+        emit_event("forja_3d", "render_run_batch", "WORKING",
+                   f"Escena {idx:02d}", run_id=run_id, progress=pos / len(scenes))
         if only is not None and idx not in only:
             continue
 
@@ -214,6 +225,10 @@ def run_batch(args) -> int:
     selected = [idx for idx in results if results[idx]["status"] in (STATUS_OK, STATUS_SKIP)]
     all_good = (fail_count == 0 and pending_count == 0
                 and len(selected) == (len(scenes) if only is None else len(only)))
+    emit_event("forja_3d", "render_run_batch", "ERROR" if fail_count else "DONE",
+               f"render: OK={ok_count} SKIP={skip_count} PENDING={pending_count} FAIL={fail_count}",
+               run_id=run_id,
+               meta={"ok": ok_count, "skip": skip_count, "pending": pending_count, "fail": fail_count})
 
     if args.assemble:
         if not all_good:

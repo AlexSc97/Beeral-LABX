@@ -37,6 +37,12 @@ from deconstruct import (  # noqa: E402
     estimate_tokens,
 )
 
+try:  # telemetria de fabrica (opcional): jamas debe romper el pipeline
+    from factory_events import emit_event  # noqa: E402
+except Exception:  # pragma: no cover
+    def emit_event(*a, **k):  # type: ignore[misc]
+        return None
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_SCHEMA_PATH = PROJECT_ROOT / "schemas" / "script_storyboard.json"
 PATTERN_SCHEMA_PATH = PROJECT_ROOT / "schemas" / "pattern_card.json"
@@ -563,6 +569,10 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
         over = combined_est > max_usd
         print(f"[dry-run] dentro_de_presupuesto={'no (pasaria en corrida real)' if over else 'si'}")
         print("[dry-run] plan: guionista -> verificacion física -> anti-plagio -> auditor adversarial -> guardar")
+        emit_event("escritor", "generate_script", "DONE", "dry-run (sin LLM)",
+                   meta={"dry_run": True})
+        emit_event("critico", "generate_script", "DONE", "dry-run (sin LLM)",
+                   meta={"dry_run": True})
         return 0
 
     if combined_est > max_usd:
@@ -571,6 +581,8 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
 
     provider_cfg = resolve_provider(env, args.provider)
 
+    emit_event("escritor", "generate_script", "WORKING", "Guionista redacta el storyboard",
+               meta={"writer_model": args.writer_model})
     writer = invoke_llm(provider_cfg, args.writer_model, WRITER_SYSTEM_PROMPT, writer_user,
                         reasoning_effort=args.reasoning_effort)
     writer_data = writer["data"]
@@ -580,13 +592,17 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     if not hook_variant or not isinstance(hypothesis_tested, dict) or not isinstance(scenes, list):
         print("ERROR: respuesta del guionista incompleta (faltan hook_variant/hypothesis_tested/scenes)",
               file=sys.stderr)
+        emit_event("escritor", "generate_script", "ERROR", "respuesta del guionista incompleta")
         return 2
 
     try:
         total_duration_sec = verify_timeline(scenes)
     except TimeLineError as e:
         print(f"ERROR: linea de tiempo rota -> {e}", file=sys.stderr)
+        emit_event("escritor", "generate_script", "ERROR", f"linea de tiempo rota: {e}")
         return 2
+    emit_event("escritor", "generate_script", "DONE",
+               f"storyboard listo ({len(scenes)} escenas, {total_duration_sec:.1f}s)")
 
     ref_texts = collect_reference_texts(pattern_cards, args.ref_transcripts, root)
     full_voiceover_text = " ".join(t for t in (sc["voiceover_text"] for sc in scenes) if t)
@@ -594,6 +610,7 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     if computed_metrics["max_verbatim_words_vs_refs"] > MAX_VERBATIM:
         print(f"ERROR: max_verbatim_words_vs_refs={computed_metrics['max_verbatim_words_vs_refs']} "
               f"supera {MAX_VERBATIM}: posible plagio", file=sys.stderr)
+        emit_event("escritor", "generate_script", "ERROR", "posible plagio en el borrador")
         return 2
 
     # re-verificacion de presupuesto remanente antes de la llamada del auditor
@@ -613,11 +630,17 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     if auditor_est > (max_usd - writer_actual_usd):
         print(f"ERROR: presupuesto remanente insuficiente para el auditor "
               f"(auditor_est={auditor_est:.6f}, remanente={max_usd - writer_actual_usd:.6f})", file=sys.stderr)
+        emit_event("critico", "generate_script", "ERROR", "presupuesto remanente insuficiente para el auditor")
         return 2
 
+    emit_event("critico", "generate_script", "WORKING", "Auditor adversarial revisa el borrador",
+               meta={"auditor_model": args.auditor_model})
     auditor = invoke_llm(provider_cfg, args.auditor_model, AUDITOR_SYSTEM_PROMPT, auditor_user)
     audit = dict(auditor["data"])
     audit["auditor_model"] = args.auditor_model
+    emit_event("critico", "generate_script", "DONE",
+               f"auditoria completa (verdict={audit.get('verdict')})",
+               meta={"verdict": audit.get("verdict")})
 
     a_tokens_in = auditor["tokens_in"]
     a_tokens_out = auditor["tokens_out"]
@@ -655,6 +678,7 @@ def run(args, *, now_fn=lambda: datetime.now(timezone.utc), root: Path = PROJECT
     if errors:
         detail = "; ".join(f"{'/'.join(map(str, e.path)) or '<raiz>'}: {e.message}" for e in errors[:5])
         print(f"ERROR: storyboard final no valida contra el esquema: {detail}", file=sys.stderr)
+        emit_event("escritor", "generate_script", "ERROR", f"storyboard invalido: {detail}")
         return 2
 
     runs_dir = root / "runs" / run_id

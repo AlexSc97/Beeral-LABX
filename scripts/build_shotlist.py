@@ -26,6 +26,13 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:  # telemetria de fabrica (opcional): jamas debe romper el pipeline
+    from factory_events import emit_event  # noqa: E402
+except Exception:  # pragma: no cover
+    def emit_event(*a, **k):  # type: ignore[misc]
+        return None
+
 STOPWORDS = {
     "para", "pero", "porque", "como", "cuando", "donde", "desde", "entre", "sobre",
     "todo", "todos", "toda", "todas", "cada", "otro", "otra", "otros", "otras",
@@ -135,6 +142,7 @@ def build(timing_manifest: Path, template_blend: Path, models_dir: Path,
     run_dir = timing_manifest.parent
     output_dir = output_dir or run_dir
     output_dir.mkdir(parents=True, exist_ok=True)
+    run_id = run_dir.name
     if is_shell_template(template_blend):
         print(f"[WARN] template_blend={template_blend} es el cascaron vacio (short_template.blend): "
               "camara, luces, agua y niebla SIN el modelo/personaje. Los shots saldran sin heroe. "
@@ -142,12 +150,17 @@ def build(timing_manifest: Path, template_blend: Path, models_dir: Path,
               file=sys.stderr)
     fps = int(manifest.get("fps", 30))
     scenes = manifest["scenes"]
+    emit_event("forja_3d", "build_shotlist", "WORKING",
+               f"Generacion de shotlist ({len(scenes)} escenas)", run_id=run_id)
 
     shotlist_scenes = []
     cursor_frame = 1
     for pos, scene in enumerate(scenes, start=1):
         idx = int(scene["scene_index"])
         frames = int(scene["frames"])
+        emit_event("forja_3d", "build_shotlist", "WORKING",
+                   f"Escena {idx}/{len(scenes)}", run_id=run_id,
+                   progress=pos / len(scenes))
         frame_start = cursor_frame
         frame_end = cursor_frame + frames - 1
         cursor_frame = frame_end + 1
@@ -219,6 +232,8 @@ def build(timing_manifest: Path, template_blend: Path, models_dir: Path,
                 json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n",
                 encoding="utf-8")
             written.append(shot_path)
+        emit_event("forja_3d", "build_shotlist", "DONE",
+                   f"shotlist + {len(written)} shot_XX.json generados", run_id=run_id)
         return {"shotlist": shotlist, "shots": written, "all_shots": True}
 
     # --- shot_01.json: paquete ultra-compacto para Escena 1 (comportamiento original) ---
@@ -245,6 +260,8 @@ def build(timing_manifest: Path, template_blend: Path, models_dir: Path,
     }
     (output_dir / "shot_01.json").write_text(
         json.dumps(shot_01, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    emit_event("forja_3d", "build_shotlist", "DONE", "shotlist + shot_01.json generados",
+               run_id=run_id)
     return {"shotlist": shotlist, "shot_01": shot_01}
 
 

@@ -1,0 +1,903 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BEERAL-LABX // Fábrica en Vivo</title>
+<!--
+  Fábrica Visual pixel-art de Beeral-LABX (Módulo 3/3).
+  100% autocontenida: HTML5 + CSS + Canvas 2D + JavaScript puro. Sin CDNs, sin build.
+  Contrato consumido (scripts/factory_server.py + scripts/factory_events.py):
+    WS  /ws            -> {"type":"snapshot","state":{...},"events":[...]}
+                          {"type":"event","event":{ts_utc,run_id,agent,stage,status,message,progress,meta}}
+                          {"type":"reset","state":{...}}   |  {"type":"pong"} (respuesta a "ping")
+    GET  /api/state    -> {updated_at_utc, active_run_id, total_events, simulation_running, agents, recent_runs}
+    POST /api/simulate?speed=X  (200 started | 409 already_running)
+    POST /api/reset
+-->
+<style>
+:root{
+  --bg:#0f1419; --panel:#141b22; --panel2:#1a232c; --line:#26313c;
+  --amber:#e8a838; --amber-d:#a8731f; --text:#e9e1cf; --muted:#8c8577;
+  --idle:#a89f91; --working:#2ecc71; --hitl:#e8a838; --done:#3ef0ff; --error:#ff4d4d;
+  --font:Consolas,"Lucida Console","Courier New",monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font-family:var(--font);font-size:12px}
+body{display:flex;flex-direction:column;overflow:hidden}
+header{display:flex;align-items:center;gap:10px;padding:8px 14px;background:#0b0f13;border-bottom:2px solid var(--amber-d);box-shadow:0 2px 0 #000;flex-wrap:wrap}
+h1{font-size:16px;margin:0;letter-spacing:2px;color:var(--amber);text-shadow:2px 2px 0 #000;white-space:nowrap}
+.ws{display:flex;align-items:center;gap:6px;padding:4px 8px;border:2px solid var(--line);background:var(--panel);font-weight:bold;letter-spacing:1px}
+.ws .dot{width:10px;height:10px;background:var(--error)}
+.ws.online{color:var(--working)} .ws.online .dot{background:var(--working)}
+.ws.reconnecting{color:var(--hitl)} .ws.reconnecting .dot{background:var(--hitl);animation:blink .6s steps(2) infinite}
+@keyframes blink{50%{opacity:.15}}
+.spacer{flex:1}
+button,select{font-family:var(--font);font-size:12px;font-weight:bold;color:var(--text);background:var(--panel2);border:2px solid var(--line);padding:5px 10px;cursor:pointer;box-shadow:2px 2px 0 #000;border-radius:0}
+button:hover:not(:disabled){border-color:var(--amber-d)}
+button:active:not(:disabled){transform:translate(2px,2px);box-shadow:none}
+button.primary{background:var(--amber);color:#1a1206;border-color:#ffd27a}
+button:disabled{opacity:.45;cursor:not-allowed}
+label.inline{display:flex;align-items:center;gap:4px;color:var(--muted)}
+main{flex:1;display:flex;min-height:0}
+#stage{flex:1;display:flex;align-items:center;justify-content:center;min-width:0;min-height:0;padding:12px;background:#0a0e12}
+canvas{display:block;image-rendering:crisp-edges;image-rendering:pixelated;border:2px solid var(--line);box-shadow:4px 4px 0 #000;background:#0f1419}
+aside{width:370px;flex:none;display:flex;flex-direction:column;gap:10px;padding:10px;background:#0c1116;border-left:2px solid var(--line);min-height:0}
+.card{background:var(--panel);border:2px solid var(--line);box-shadow:3px 3px 0 #000;padding:10px}
+.card h2{margin:0 0 8px;font-size:12px;letter-spacing:2px;color:var(--amber)}
+.row{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:3px 0}
+.k{color:var(--muted)} .v{font-weight:bold;word-break:break-all;text-align:right}
+.bar{height:10px;background:#0b0f13;border:2px solid var(--line);margin:6px 0 4px}
+.bar>div{height:100%;width:0;background:repeating-linear-gradient(90deg,var(--amber) 0 6px,#ffcf6e 6px 8px);transition:width .3s steps(8)}
+.pipeline{display:flex;gap:3px;margin-top:6px}
+.pipeline div{flex:1;height:8px;background:var(--idle);opacity:.55}
+.badge{padding:1px 6px;border:2px solid var(--line);font-weight:bold}
+.badge.on{color:#1a1206;background:var(--working);border-color:#8ff0b8}
+.chip{display:inline-block;padding:1px 6px;font-weight:bold;color:#0b0f13}
+pre{margin:6px 0 0;padding:6px;background:#0b0f13;border:2px solid var(--line);max-height:130px;overflow:auto;white-space:pre-wrap;word-break:break-all;color:#cfe8d8;font-size:11px}
+.muted{color:var(--muted)}
+.console{flex:1;display:flex;flex-direction:column;min-height:0}
+.console .ctrls{display:flex;gap:6px;align-items:center;margin-bottom:6px;flex-wrap:wrap}
+.console select,.console button{padding:3px 6px;font-size:11px}
+#log{flex:1;overflow-y:auto;background:#0b0f13;border:2px solid var(--line);padding:4px;min-height:80px}
+.ev{display:flex;flex-wrap:wrap;gap:0 6px;padding:2px 2px;border-bottom:1px solid #151c23;line-height:1.35;cursor:pointer}
+.ev:hover{background:#121a21}
+.ev .ts{color:var(--muted);flex:none}
+.ev .ag{flex:none;font-weight:bold;min-width:74px}
+.ev .st{flex:none;font-weight:bold;min-width:46px}
+.ev .msg{flex:1 1 100%;padding-left:66px;word-break:normal;overflow-wrap:anywhere}
+.ev .stg{color:var(--muted);font-size:10px;align-self:center}
+.ev.sys .msg{color:var(--amber);font-style:italic}
+.ev.hidden{display:none}
+@media (max-width:900px){main{flex-direction:column} aside{width:auto;height:45%;border-left:none;border-top:2px solid var(--line)}}
+</style>
+</head>
+<body>
+<header>
+  <h1>BEERAL-LABX // FÁBRICA EN VIVO</h1>
+  <div id="wsInd" class="ws reconnecting"><span class="dot"></span><span id="wsTxt">RECONNECTING</span></div>
+  <div class="spacer"></div>
+  <label class="inline" for="speedSel">velocidad
+    <select id="speedSel" title="Parámetro speed de POST /api/simulate">
+      <option value="1">1x</option><option value="2">2x</option><option value="5">5x</option>
+    </select>
+  </label>
+  <button id="btnSim" class="primary" title="POST /api/simulate">▶ Simular Corrida</button>
+  <button id="btnReset" title="POST /api/reset (vacía solo runs/factory_live.jsonl)">↺ Reset</button>
+</header>
+<main>
+  <div id="stage"><canvas id="factory" width="480" height="300" aria-label="Plano pixel-art de la fábrica"></canvas></div>
+  <aside>
+    <section class="card">
+      <h2>▣ CORRIDA ACTIVA</h2>
+      <div class="row"><span class="k">run_id</span><span id="runId" class="v">—</span></div>
+      <div class="bar"><div id="runBar"></div></div>
+      <div class="row"><span id="runPct" class="v">0%</span><span id="runDone" class="k">0/7 DONE</span></div>
+      <div class="row"><span class="k">eventos: <b id="runEvents" style="color:var(--text)">0</b></span><span id="simBadge" class="badge">SIM: inactiva</span></div>
+      <div id="pipeline" class="pipeline"></div>
+    </section>
+    <section class="card">
+      <h2>◉ ESTACIÓN SELECCIONADA</h2>
+      <div id="selBody" class="muted">Haz click en una estación del plano.</div>
+    </section>
+    <section class="card console">
+      <h2>▤ CONSOLA EN VIVO</h2>
+      <div class="ctrls">
+        <select id="filterSel"><option value="all">Todos los agentes</option></select>
+        <label class="inline"><input type="checkbox" id="autoScroll" checked> auto-scroll</label>
+        <button id="btnClear" title="Limpia solo la vista local">limpiar</button>
+      </div>
+      <div id="log"></div>
+    </section>
+  </aside>
+</main>
+<script>
+(() => {
+'use strict';
+
+// ===================== CONTRATO (scripts/factory_events.py) =====================
+const AGENTS = ['vigia', 'cirujano', 'escritor', 'critico', 'cabina_audio', 'forja_3d', 'despacho'];
+const STATUSES = ['IDLE', 'WORKING', 'WAITING_HITL', 'DONE', 'ERROR'];
+const STATUS_COLOR = { IDLE: '#a89f91', WORKING: '#2ecc71', WAITING_HITL: '#e8a838', DONE: '#3ef0ff', ERROR: '#ff4d4d' };
+const STATUS_SHORT = { IDLE: 'IDLE', WORKING: 'WORK', WAITING_HITL: 'HITL', DONE: 'DONE', ERROR: 'ERR' };
+const NAMES = { vigia: 'Vigía', cirujano: 'Cirujano', escritor: 'Escritor', critico: 'Crítico',
+  cabina_audio: 'Cabina Audio', forja_3d: 'Forja 3D', despacho: 'Despacho' };
+const AGENT_TAG = { vigia: '#5fd18a', cirujano: '#d8d8e8', escritor: '#7fa6e0', critico: '#d07fae',
+  cabina_audio: '#e08a5a', forja_3d: '#ff9f43', despacho: '#e8c46a' };
+
+// ===================== ENDPOINTS =====================
+const ORIGIN = (location.protocol === 'http:' || location.protocol === 'https:') ? location.origin : 'http://127.0.0.1:8765';
+const WS_URL = ORIGIN.replace(/^http/, 'ws') + '/ws';
+
+// ===================== LAYOUT LÓGICO =====================
+const LW = 480, LH = 300;
+const FONT = 'Consolas, "Lucida Console", "Courier New", monospace';
+const ST = {
+  vigia:        { x: 62,  y: 100, f: 1,  row: 0, label: 'VIGÍA',        blocks: 'Bloques 1–2' },
+  cirujano:     { x: 168, y: 100, f: 1,  row: 0, label: 'CIRUJANO',     blocks: 'Bloque 3' },
+  escritor:     { x: 272, y: 100, f: 1,  row: 0, label: 'ESCRITOR',     blocks: 'Bloque 4 (writer)' },
+  critico:      { x: 392, y: 100, f: -1, row: 0, label: 'CRÍTICO',      blocks: 'Bloque 4 (auditor)' },
+  cabina_audio: { x: 392, y: 228, f: 1,  row: 1, label: 'CABINA AUDIO', blocks: 'Bloque 5' },
+  forja_3d:     { x: 250, y: 228, f: 1,  row: 1, label: 'FORJA 3D',     blocks: 'Bloques 5b–5c' },
+  despacho:     { x: 104, y: 228, f: -1, row: 1, label: 'DESPACHO',     blocks: 'Ensamble + Retención' },
+};
+const PAL = {
+  vigia:        { h: '#2b2b2b', b: '#3d8b5a', d: '#2a5f3e', s: '#e0b48c' },
+  cirujano:     { h: '#6b4a2b', b: '#d6d6e2', d: '#9a9aae', s: '#f0c8a0' },
+  escritor:     { h: '#a0522d', b: '#4a6fa5', d: '#33507a', s: '#e8bf95' },
+  critico:      { h: '#1a1a1a', b: '#8a4a6f', d: '#5e3049', s: '#c8956a' },
+  cabina_audio: { h: '#d9b45a', b: '#b5562e', d: '#7e3a1e', s: '#f0c8a0' },
+  forja_3d:     { h: '#3a2a1a', b: '#5a6270', d: '#3c424d', s: '#b07850' },
+  despacho:     { h: '#7a1f1f', b: '#7a5a2e', d: '#543d1e', s: '#e8bf95' },
+};
+const PHASE = {}; AGENTS.forEach((a, i) => { PHASE[a] = i * 0.73; });
+
+// Cinta transportadora: ENTRADA (arriba-izq) -> fila superior -> bajada derecha -> fila inferior -> SALIDA (izq).
+const BELT = [[14, 146], [458, 146], [458, 272], [-12, 272]];
+const SEGS = []; let BELT_LEN = 0;
+for (let i = 0; i < BELT.length - 1; i++) {
+  const [x1, y1] = BELT[i], [x2, y2] = BELT[i + 1];
+  const len = Math.hypot(x2 - x1, y2 - y1);
+  SEGS.push({ x1, y1, x2, y2, len, s0: BELT_LEN, hz: y1 === y2 });
+  BELT_LEN += len;
+}
+function beltPoint(s) {
+  for (const g of SEGS) {
+    if (s <= g.s0 + g.len) { const u = Math.max(0, (s - g.s0) / g.len); return [g.x1 + (g.x2 - g.x1) * u, g.y1 + (g.y2 - g.y1) * u, g.hz]; }
+  }
+  const g = SEGS[SEGS.length - 1]; return [g.x2, g.y2, true];
+}
+function portS(a) { const st = ST[a]; return st.row === 0 ? st.x - 14 : SEGS[0].len + SEGS[1].len + (458 - st.x); }
+const charX = a => ST[a].x - 14 * ST[a].f;
+function monRect(a) { const st = ST[a]; const w = 26, h = 18; const mx = st.x + 16 * st.f; return { x: mx - w / 2, y: st.y - 4 - h, w, h, cx: mx }; }
+function hitRect(a) { const st = ST[a]; return { x: st.x - 46, y: st.y - 54, w: a === 'forja_3d' ? 122 : 92, h: 92 }; }
+
+// ===================== ESTADO =====================
+const S = {
+  agents: {}, runId: null, totalEvents: 0, simRunning: false,
+  selected: null, hover: null, filter: 'all', changedAt: {}, lastAgent: null,
+};
+function defaultAgent(a) { return { agent: a, status: 'IDLE', stage: null, message: '', progress: null, run_id: null, ts_utc: null, meta: {} }; }
+AGENTS.forEach(a => { S.agents[a] = defaultAgent(a); S.changedAt[a] = -99; });
+
+let packets = [], papers = [], parts = [];
+const radar = { ang: 0, blips: Array.from({ length: 6 }, (_, i) => ({ ang: (i * 2.3) % (Math.PI * 2), r: 3 + (i * 5) % 5 })) };
+let beltOffset = 0;
+const nowS = () => performance.now() / 1000;
+
+// ===================== CANVAS =====================
+const canvas = document.getElementById('factory');
+const ctx = canvas.getContext('2d');
+const stage = document.getElementById('stage');
+let SCALE = 1;
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  const availW = Math.max(100, stage.clientWidth - 28), availH = Math.max(80, stage.clientHeight - 28);
+  // Escala CSS al máximo disponible; backing store con factor entero >= escala real (nítido + pixelated).
+  const fit = Math.max(0.5, Math.min(availW / LW, availH / LH));
+  const k = Math.max(1, Math.ceil(fit * dpr));
+  SCALE = k;
+  canvas.width = LW * k; canvas.height = LH * k;
+  canvas.style.width = Math.floor(LW * fit) + 'px'; canvas.style.height = Math.floor(LH * fit) + 'px';
+  ctx.imageSmoothingEnabled = false;
+}
+new ResizeObserver(resize).observe(stage);
+window.addEventListener('resize', resize);
+resize();
+
+function R(x, y, w, h, c) { ctx.fillStyle = c; ctx.fillRect(Math.round(x), Math.round(y), w, h); }
+function P(x, y, c) { ctx.fillStyle = c; ctx.fillRect(Math.round(x), Math.round(y), 1, 1); }
+function line(x0, y0, x1, y1, c) {
+  x0 = Math.round(x0); y0 = Math.round(y0); x1 = Math.round(x1); y1 = Math.round(y1);
+  const dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+  let err = dx + dy; ctx.fillStyle = c;
+  for (let n = 0; n < 400; n++) {
+    ctx.fillRect(x0, y0, 1, 1);
+    if (x0 === x1 && y0 === y1) break;
+    const e2 = 2 * err; if (e2 >= dy) { err += dy; x0 += sx; } if (e2 <= dx) { err += dx; y0 += sy; }
+  }
+}
+function pcircle(cx, cy, r, c) { const n = Math.max(12, Math.round(r * 7)); for (let i = 0; i < n; i++) { const a = i / n * Math.PI * 2; P(cx + Math.cos(a) * r, cy + Math.sin(a) * r, c); } }
+function text(str, x, y, px, c, align = 'left', bold = true) {
+  ctx.font = (bold ? 'bold ' : '') + px + 'px ' + FONT; ctx.textAlign = align; ctx.textBaseline = 'top'; ctx.fillStyle = c; ctx.fillText(str, x, y);
+}
+function drawMatrix(mat, x, y, sc, cmap, flip = false) {
+  for (let r = 0; r < mat.length; r++) {
+    const row = mat[r];
+    for (let c = 0; c < row.length; c++) {
+      const col = cmap[row[c]]; if (!col) continue;
+      const cc = flip ? row.length - 1 - c : c;
+      R(x + cc * sc, y + r * sc, sc, sc, col);
+    }
+  }
+}
+
+// ===================== SPRITES PROCEDURALES (16x16) =====================
+const BODY = [
+  '................',
+  '.....kkkkkk.....',
+  '....khhhhhhk....',
+  '...khhhhhhhhk...',
+  '...khsssssshk...',
+  '...ksessssesk...',
+  '...kssssssssk...',
+  '....kssmmssk....',
+  '.....kssssk.....',
+  '....kbbbbbbk....',
+  '...kbbbwwbbbk...',
+  '...kbbbbbbbbk...',
+  '...kbbbbbbbbk...',
+  '...kddddddddk...',
+  '...kddddddddk...',
+  '...kkkkkkkkkk...',
+];
+const ARMS = {
+  rest:   [[2,10,'b'],[2,11,'b'],[2,12,'s'],[13,10,'b'],[13,11,'b'],[13,12,'s']],
+  typeA:  [[2,10,'b'],[2,11,'b'],[3,12,'b'],[4,13,'s'],[13,10,'b'],[13,11,'b'],[12,12,'b'],[11,12,'s']],
+  typeB:  [[2,10,'b'],[2,11,'b'],[3,12,'b'],[4,12,'s'],[13,10,'b'],[13,11,'b'],[12,12,'b'],[11,13,'s']],
+  sip:    [[2,11,'b'],[2,10,'b'],[3,9,'b'],[4,8,'s'],[4,7,'s'],[5,6,'g'],[6,6,'g'],[5,7,'g'],[6,7,'g'],[13,10,'b'],[13,11,'b'],[13,12,'s']],
+  raiseA: [[2,10,'b'],[2,11,'b'],[2,12,'s'],[13,9,'b'],[14,8,'b'],[14,7,'b'],[14,6,'b'],[14,5,'s'],[14,4,'s']],
+  raiseB: [[2,10,'b'],[2,11,'b'],[2,12,'s'],[13,9,'b'],[14,8,'b'],[14,7,'b'],[15,6,'b'],[15,5,'s'],[15,4,'s']],
+  cheerA: [[2,9,'b'],[1,8,'b'],[1,7,'b'],[1,6,'s'],[1,5,'s'],[13,9,'b'],[14,8,'b'],[14,7,'b'],[14,6,'s'],[14,5,'s']],
+  cheerB: [[2,9,'b'],[1,8,'b'],[0,7,'b'],[0,6,'s'],[0,5,'s'],[13,9,'b'],[14,8,'b'],[15,7,'b'],[15,6,'s'],[15,5,'s']],
+  head:   [[2,9,'b'],[2,8,'b'],[2,7,'b'],[2,6,'b'],[3,5,'s'],[3,4,'s'],[13,9,'b'],[13,8,'b'],[13,7,'b'],[13,6,'b'],[12,5,'s'],[12,4,'s']],
+};
+const ICON_CHECK = ['......c', '.....cc', 'c...cc.', 'cc.cc..', '.ccc...', '..c....'];
+const ICON_X = ['r.....r', 'rr...rr', '.rr.rr.', '..rrr..', '.rr.rr.', 'rr...rr', 'r.....r'];
+const ICON_EXCL = ['kkkkk', 'kaaak', 'kaaak', 'kaaak', 'kkakk', '.kkk.', 'kaaak', 'kkkkk'];
+
+function pose(a, status, t) {
+  const ph = PHASE[a], since = t - S.changedAt[a];
+  const breathe = Math.floor((t + ph) * 1.2) % 2;
+  switch (status) {
+    case 'WORKING': return { arms: Math.floor(t * 8 + ph * 3) % 2 ? 'typeA' : 'typeB', bob: Math.floor(t * 8) % 4 === 0 ? 1 : 0, dx: 0 };
+    case 'WAITING_HITL': return { arms: Math.floor(t * 3) % 2 ? 'raiseA' : 'raiseB', bob: 0, dx: 0 };
+    case 'DONE': return since < 3 ? { arms: Math.floor(t * 4) % 2 ? 'cheerA' : 'cheerB', bob: Math.floor(t * 4) % 2 ? -1 : 0, dx: 0 } : { arms: 'rest', bob: breathe, dx: 0 };
+    case 'ERROR': return { arms: 'head', bob: 1, dx: Math.floor(t * 12) % 2 ? 1 : 0 };
+    default: return { arms: ((t + ph * 7) % 7) < 1.4 ? 'sip' : 'rest', bob: breathe, dx: 0 };
+  }
+}
+function drawCharacter(a, t) {
+  const st = ST[a], ag = S.agents[a], pal = PAL[a];
+  const p = pose(a, ag.status, t);
+  const cx = charX(a), ox = cx - 16 + p.dx, oy = st.y - 28 + p.bob;
+  const blink = ((t + PHASE[a] * 3) % 4.3) < 0.15 || ag.status === 'ERROR' && Math.floor(t * 2) % 2;
+  const cmap = { k: '#1a1410', h: pal.h, s: pal.s, e: blink ? pal.s : '#1a1410', m: '#7a3b2e', b: pal.b, d: pal.d, w: '#f3e9d2', g: '#e8a838' };
+  // silla
+  R(cx - 11, st.y - 16, 22, 16, '#231c22'); R(cx - 11, st.y - 16, 22, 2, '#3a2e38');
+  drawMatrix(BODY, ox, oy, 2, cmap, st.f < 0);
+  const flip = st.f < 0;
+  for (const [c, r, k] of ARMS[p.arms]) { const cc = flip ? 15 - c : c; R(ox + cc * 2, oy + r * 2, 2, 2, cmap[k]); }
+  return p;
+}
+
+// ===================== ESCENARIO =====================
+function drawRoom(t) {
+  R(0, 0, LW, LH, '#0f1419');
+  R(0, 0, LW, 32, '#0b1015');
+  const bands = [['#0e1628', 4], ['#141e36', 3], ['#1d2744', 3], ['#3a2f4a', 3], ['#7a4636', 3]];
+  for (const wx of [16, 110, 330, 424]) {
+    R(wx - 2, 3, 44, 22, '#2a333d');
+    let yy = 5; for (const [c, h] of bands) { R(wx, yy, 40, h, c); yy += h; }
+    for (let i = 0; i < 4; i++) { const sx = wx + 3 + ((i * 11 + wx) % 36), sy = 6 + (i * 3) % 6; if ((Math.floor(t * 1.5 + i + wx) % 5) !== 0) P(sx, sy, '#e9e1cf'); }
+    R(wx + 19, 5, 2, 16, '#2a333d'); R(wx, 12, 40, 1, '#2a333d');
+  }
+  // letrero
+  R(176, 6, 128, 18, '#1a1206'); R(176, 6, 128, 1, '#a8731f'); R(176, 23, 128, 1, '#a8731f'); R(176, 6, 1, 18, '#a8731f'); R(303, 6, 1, 18, '#a8731f');
+  const glow = Math.floor(t * 0.7) % 9 === 0 ? '#a8731f' : '#e8a838';
+  text('BEERAL-LABX', 240, 9, 11, glow, 'center');
+  R(0, 30, LW, 2, '#a8731f'); R(0, 32, LW, 2, '#3a2a12');
+  // piso industrial
+  for (let y = 34; y < LH; y += 16) for (let x = 0; x < LW; x += 16) R(x, y, 16, 16, ((x + y) >> 4) % 2 ? '#121920' : '#141b23');
+  for (let x = 0; x < LW; x += 16) R(x, 34, 1, LH - 34, '#19222b');
+  for (let y = 34; y < LH; y += 16) R(0, y, LW, 1, '#19222b');
+  // luz cálida bajo cada estación
+  ctx.globalAlpha = 0.07;
+  for (const a of AGENTS) { const st = ST[a]; R(st.x - 44, st.y - 40, 88, 66, '#e8a838'); }
+  ctx.globalAlpha = 1;
+}
+
+function anyWorking() { return AGENTS.some(a => S.agents[a].status === 'WORKING'); }
+
+function drawBelt(t) {
+  for (const g of SEGS) {
+    const x = Math.min(g.x1, g.x2), y = Math.min(g.y1, g.y2);
+    if (g.hz) { R(x, y - 6, g.len + 6, 12, '#0b0f13'); R(x, y - 5, g.len + 6, 10, '#232c35'); R(x, y - 5, g.len + 6, 1, '#3a4552'); R(x, y + 4, g.len + 6, 1, '#161c22'); }
+    else { R(x - 6, y, 12, g.len, '#0b0f13'); R(x - 5, y, 10, g.len, '#232c35'); R(x - 5, y, 1, g.len, '#3a4552'); R(x + 4, y, 1, g.len, '#161c22'); }
+  }
+  for (let s = beltOffset % 8; s < BELT_LEN; s += 8) {
+    const [x, y, hz] = beltPoint(s);
+    if (hz) R(x, y - 4, 1, 8, '#2e3a46'); else R(x - 4, y, 8, 1, '#2e3a46');
+  }
+  for (let s = (beltOffset * 0.5) % 48; s < BELT_LEN; s += 48) {
+    const [x, y, hz] = beltPoint(s);
+    if (hz && y > 200) { P(x - 1, y - 1, '#a8731f'); P(x - 2, y, '#a8731f'); P(x - 1, y + 1, '#a8731f'); }
+    else if (hz) { P(x + 1, y - 1, '#a8731f'); P(x + 2, y, '#a8731f'); P(x + 1, y + 1, '#a8731f'); }
+    else { P(x - 1, y + 1, '#a8731f'); P(x, y + 2, '#a8731f'); P(x + 1, y + 1, '#a8731f'); }
+  }
+  // patas
+  for (let x = 24; x < 456; x += 32) { R(x, 152, 3, 4, '#0b0f13'); R(x, 278, 3, 4, '#0b0f13'); }
+  // entrada / salida
+  R(2, 136, 16, 20, '#2a333d'); R(4, 138, 12, 16, '#0b0f13'); text('ENTRADA', 4, 158, 5, '#8c8577');
+  R(0, 262, 6, 20, '#0b0f13'); text('◀ SALIDA', 4, 284, 6, '#e8a838');
+}
+
+function drawDesk(x, y, w) {
+  R(x - w / 2, y, w, 4, '#e8a838'); R(x - w / 2, y, w, 1, '#ffd27a'); R(x - w / 2, y + 4, w, 2, '#a8731f');
+  R(x - w / 2 + 2, y + 6, w - 4, 10, '#5a3d17'); R(x - w / 2 + 2, y + 6, w - 4, 1, '#3a270e');
+  R(x - 6, y + 9, 12, 1, '#a8731f');
+  R(x - w / 2 + 3, y + 16, 3, 6, '#3a270e'); R(x + w / 2 - 6, y + 16, 3, 6, '#3a270e');
+}
+function drawMonitor(a) {
+  const m = monRect(a), st = ST[a];
+  R(m.cx - 2, st.y - 4, 4, 4, '#2a2a30'); R(m.cx - 6, st.y - 1, 12, 1, '#2a2a30');
+  R(m.x - 2, m.y - 2, m.w + 4, m.h + 4, '#c98b2a'); R(m.x - 2, m.y - 2, m.w + 4, 1, '#ffd27a');
+  R(m.x - 1, m.y - 1, m.w + 2, m.h + 2, '#3a2a12'); R(m.x, m.y, m.w, m.h, '#06120c');
+  return m;
+}
+function drawPlate(a, t) {
+  const st = ST[a], ag = S.agents[a], col = STATUS_COLOR[ag.status] || STATUS_COLOR.IDLE;
+  const x = st.x - 38, y = st.y + 25;
+  R(x, y, 76, 12, '#0b0f13'); R(x, y, 76, 1, '#a8731f'); R(x, y + 12, 76, 1, '#3a2a12');
+  let lamp = col;
+  if (ag.status === 'WAITING_HITL' && Math.floor(t * 4) % 2) lamp = '#3a2a12';
+  if (ag.status === 'WORKING') lamp = Math.floor(t * 3) % 2 ? '#2ecc71' : '#e8a838';
+  R(x + 3, y + 4, 5, 5, lamp);
+  text(st.label, x + 11, y + 3, 6, '#e9e1cf', 'left');
+  text(STATUS_SHORT[ag.status] || ag.status, x + 73, y + 3, 6, col, 'right');
+}
+
+// --------- pantallas por estación ---------
+function screenOverlay(m, ag, t) {
+  if (ag.status === 'ERROR') {
+    ctx.globalAlpha = Math.floor(t * 6) % 2 ? 0.55 : 0.35; R(m.x, m.y, m.w, m.h, '#ff4d4d'); ctx.globalAlpha = 1;
+    text('ERR', m.cx, m.y + 5, 7, '#fff', 'center');
+  } else if (ag.status === 'DONE') {
+    R(m.x, m.y, m.w, 1, '#3ef0ff'); R(m.x, m.y + m.h - 1, m.w, 1, '#3ef0ff');
+  }
+}
+function scrVigia(m, ag, t) {
+  const cx = Math.round(m.cx), cy = Math.round(m.y + m.h / 2), r = 8, work = ag.status === 'WORKING';
+  pcircle(cx, cy, r, '#145a32'); pcircle(cx, cy, 4, '#0f3d22'); R(cx - r, cy, r * 2 + 1, 1, '#0f3d22'); R(cx, cy - r, 1, r * 2 + 1, '#0f3d22');
+  for (let k = 3; k >= 0; k--) {
+    const an = radar.ang - k * 0.18; ctx.globalAlpha = 1 - k * 0.25;
+    line(cx, cy, cx + Math.cos(an) * r, cy + Math.sin(an) * r, k ? '#1e8f4e' : '#7dffb0');
+  }
+  ctx.globalAlpha = 1;
+  for (const b of radar.blips) {
+    let d = (radar.ang - b.ang) % (Math.PI * 2); if (d < 0) d += Math.PI * 2;
+    const al = Math.max(0, 1 - d / 2.2) * (work ? 1 : 0.35); if (al <= 0.05) continue;
+    ctx.globalAlpha = al; R(cx + Math.cos(b.ang) * b.r, cy + Math.sin(b.ang) * b.r, 2, 2, work ? '#ffe066' : '#7dffb0'); ctx.globalAlpha = 1;
+  }
+}
+function scrCirujano(m, ag, t) {
+  const work = ag.status === 'WORKING', base = work ? Math.floor(t * 3) : 0;
+  const cols = ['#6b8fb5', '#c9785a', '#7fb069', '#d8b45a', '#9a6fb0'];
+  R(m.x + 1, m.y + 4, m.w - 2, 10, '#1a1a1a');
+  for (let i = 0; i < 3; i++) { R(m.x + 3 + i * 8, m.y + 6, 6, 6, cols[(base + i) % cols.length]); }
+  for (let i = 0; i < 6; i++) { P(m.x + 2 + i * 4, m.y + 4, '#555'); P(m.x + 2 + i * 4, m.y + 13, '#555'); }
+  if (work) { const hx = m.x + 2 + (Math.floor(t * 3) % 3) * 8; R(hx, m.y + 5, 8, 1, '#ffe066'); R(hx, m.y + 12, 8, 1, '#ffe066'); }
+}
+function scrEscritor(m, ag, t) {
+  const work = ag.status === 'WORKING', n = work ? Math.floor(t * 4) % 7 : 4;
+  for (let i = 0; i < Math.min(n, 5); i++) R(m.x + 2, m.y + 2 + i * 3, 6 + ((i * 7) % 15), 1, '#9fd4ff');
+  if (Math.floor(t * 2) % 2) R(m.x + 2 + (work ? (Math.floor(t * 8) % 18) : 4), m.y + 2 + Math.min(n, 5) * 3, 2, 2, '#e8a838');
+}
+function scrCritico(m, ag, t) {
+  for (let i = 0; i < 5; i++) R(m.x + 2, m.y + 2 + i * 3, 8 + ((i * 5) % 12), 1, '#cfcfcf');
+  if (ag.status === 'WORKING') {
+    for (let i = 0; i < 5; i++) if ((Math.floor(t * 2) + i) % 3 === 0) { const y = m.y + 2 + i * 3; R(m.x + 20, y - 1, 1, 1, '#ff4d4d'); R(m.x + 21, y, 1, 1, '#ff4d4d'); R(m.x + 22, y + 1, 1, 1, '#ff4d4d'); R(m.x + 22, y - 1, 1, 1, '#ff4d4d'); R(m.x + 20, y + 1, 1, 1, '#ff4d4d'); }
+  }
+  if (ag.status === 'WAITING_HITL' && Math.floor(t * 3) % 2) { R(m.x, m.y, m.w, m.h, '#2a1d06'); text('?', m.cx, m.y + 3, 12, '#e8a838', 'center'); }
+}
+const eq = new Array(8).fill(1);
+function scrAudio(m, ag, t) {
+  const work = ag.status === 'WORKING';
+  for (let i = 0; i < 8; i++) {
+    const target = work ? 2 + Math.abs(Math.sin(t * (5 + i * 1.7) + i * 1.3) * Math.cos(t * 2.1 + i)) * 13 : 1;
+    eq[i] += (target - eq[i]) * 0.35;
+    const h = Math.max(1, Math.round(eq[i]));
+    for (let k = 0; k < h; k++) R(m.x + 2 + i * 3, m.y + m.h - 2 - k, 2, 1, k > 10 ? '#ff4d4d' : k > 6 ? '#e8a838' : '#2ecc71');
+  }
+}
+function scrForja(m, ag, t) {
+  const work = ag.status === 'WORKING';
+  const cx = m.cx, cy = m.y + 7, rr = 5, an = work ? t * 2.5 : 0.6;
+  const pts = [0, 1, 2, 3].map(i => [cx + Math.cos(an + i * Math.PI / 2) * rr, cy + Math.sin(an + i * Math.PI / 2) * rr * 0.6]);
+  for (let i = 0; i < 4; i++) { const [x0, y0] = pts[i], [x1, y1] = pts[(i + 1) % 4]; line(x0, y0, x1, y1, '#ff9f43'); line(x0, y0 - 4, x1, y1 - 4, '#ffd27a'); line(x0, y0, x0, y0 - 4, '#c9785a'); }
+  const prog = typeof ag.progress === 'number' ? Math.max(0, Math.min(1, ag.progress)) : (ag.status === 'DONE' ? 1 : 0);
+  R(m.x + 2, m.y + m.h - 4, m.w - 4, 3, '#1b2a1f');
+  R(m.x + 2, m.y + m.h - 4, Math.round((m.w - 4) * prog), 3, prog >= 1 ? '#3ef0ff' : '#2ecc71');
+  // barra escenas/frames sobre el monitor
+  const mm = /(\d+)\s*\/\s*(\d+)/.exec(ag.message || '');
+  if (mm || typeof ag.progress === 'number') {
+    const lbl = (mm ? 'ESC ' + mm[1] + '/' + mm[2] : 'RENDER') + (typeof ag.progress === 'number' ? ' ' + Math.round(prog * 100) + '%' : '');
+    R(m.x - 4, m.y - 11, m.w + 8, 8, '#0b0f13'); text(lbl, m.cx, m.y - 10, 5, '#ffd27a', 'center');
+  }
+}
+function scrDespacho(m, ag, t) {
+  if (ag.status === 'WORKING') {
+    text('MP4', m.cx, m.y + 2, 7, '#e8c46a', 'center');
+    const p = (t * 0.6) % 1; R(m.x + 2, m.y + 12, m.w - 4, 3, '#2a2210'); R(m.x + 2, m.y + 12, Math.round((m.w - 4) * p), 3, '#e8a838');
+  } else if (ag.status === 'DONE') text('OK', m.cx, m.y + 5, 8, '#3ef0ff', 'center');
+  else text('MP4', m.cx, m.y + 5, 7, '#5a4a20', 'center');
+}
+const SCREENS = { vigia: scrVigia, cirujano: scrCirujano, escritor: scrEscritor, critico: scrCritico, cabina_audio: scrAudio, forja_3d: scrForja, despacho: scrDespacho };
+
+// --------- props por estación ---------
+function propsBack(a, t) {
+  const st = ST[a], ag = S.agents[a];
+  if (a === 'cabina_audio') {
+    const x = st.x - 42, y = st.y - 56;
+    R(x - 2, y - 2, 88, 58, '#c98b2a'); R(x, y, 84, 56, '#2a1f2e');
+    for (let yy = 0; yy < 56; yy += 4) for (let xx = 0; xx < 84; xx += 4) if (((xx + yy) >> 2) % 2) R(x + xx, y + yy, 4, 4, '#342838');
+    const on = ag.status === 'WORKING';
+    R(st.x - 14, y - 10, 28, 8, on ? '#ff4d4d' : '#3a1a1a'); text('ON AIR', st.x, y - 9, 5, on ? '#fff' : '#6a3a3a', 'center');
+  } else if (a === 'cirujano') {
+    const y = st.y - 56; R(st.x - 34, y, 68, 1, '#8c8577');
+    for (let i = 0; i < 4; i++) {
+      const sx = st.x - 30 + i * 17, sway = ag.status === 'WORKING' ? Math.round(Math.sin(t * 3 + i)) : 0;
+      R(sx + sway, y + 1, 7, 18, '#1a1a1a');
+      for (let k = 0; k < 4; k++) { P(sx + sway, y + 3 + k * 4, '#777'); P(sx + 6 + sway, y + 3 + k * 4, '#777'); R(sx + 2 + sway, y + 2 + k * 4, 3, 3, ['#6b8fb5', '#c9785a', '#7fb069', '#d8b45a'][(i + k) % 4]); }
+      R(sx + 2, y - 1, 3, 2, '#e8a838');
+    }
+  } else if (a === 'vigia') {
+    R(st.x + 34, st.y - 40, 1, 40, '#3a4552'); pcircle(st.x + 34, st.y - 42, 2, '#5fd18a');
+    if (Math.floor(t * 2) % 2) P(st.x + 34, st.y - 42, '#ffe066');
+  }
+}
+function propsFront(a, t, p) {
+  const st = ST[a], ag = S.agents[a], cx = charX(a), work = ag.status === 'WORKING';
+  // taza de café (si no se está bebiendo)
+  if (p.arms !== 'sip') { const mx = cx - 12 * st.f; R(mx - 1, st.y - 3, 3, 3, '#e8a838'); P(mx + 2, st.y - 2, '#e8a838'); if (Math.floor(t * 2 + PHASE[a]) % 3 === 0) P(mx, st.y - 5, '#8c8577'); }
+  if (a === 'cirujano') {
+    // tira sobre la mesa + lupa
+    R(st.x - 30, st.y + 1, 40, 2, '#1a1a1a');
+    const lx = work ? st.x - 26 + ((t * 18) % 34) : st.x - 8;
+    pcircle(lx, st.y - 22, 4, '#d8d8e8'); ctx.globalAlpha = 0.35; R(lx - 3, st.y - 25, 6, 6, '#9fd4ff'); ctx.globalAlpha = 1;
+    line(lx + 3, st.y - 19, lx + 6, st.y - 15, '#a8731f');
+  } else if (a === 'escritor' || a === 'critico') {
+    const px = st.x - 30 * st.f; for (let i = 0; i < 3; i++) R(px - 4, st.y - 2 - i, 8, 1, i % 2 ? '#d8d0c0' : '#f3e9d2');
+    if (a === 'critico') { R(st.x - 26 * st.f - 2, st.y - 3, 5, 2, '#ff4d4d'); }
+  } else if (a === 'cabina_audio') {
+    R(cx + 10, st.y - 14, 1, 14, '#3a3a40'); R(cx + 6, st.y - 15, 5, 1, '#3a3a40');
+    R(cx + 3, st.y - 21, 4, 7, '#2a2a30'); R(cx + 4, st.y - 20, 2, 5, work ? '#5a5a66' : '#44444c');
+    if (work && Math.floor(t * 6) % 2) { P(cx + 1, st.y - 22, '#e8a838'); P(cx - 1, st.y - 24, '#e8a838'); }
+  } else if (a === 'forja_3d') {
+    const tx = st.x + 50, ty = st.y - 16;
+    R(tx, ty, 18, 38, '#1c1f26'); R(tx, ty, 18, 1, '#3a4552'); R(tx + 17, ty, 1, 38, '#0b0f13');
+    for (let i = 0; i < 2; i++) {
+      const fy = ty + 4 + i * 11; R(tx + 3, fy, 10, 10, '#0b0f13'); pcircle(tx + 8, fy + 5, 4, '#3a4552');
+      const fr = Math.floor(t * (work ? 16 : 2) + i) % 2;
+      if (fr) { line(tx + 5, fy + 5, tx + 11, fy + 5, '#8c8577'); line(tx + 8, fy + 2, tx + 8, fy + 8, '#8c8577'); }
+      else { line(tx + 6, fy + 3, tx + 10, fy + 7, '#8c8577'); line(tx + 10, fy + 3, tx + 6, fy + 7, '#8c8577'); }
+    }
+    R(tx + 3, ty + 27, 12, 2, work ? (Math.floor(t * 8) % 2 ? '#ff3b1f' : '#ff9f43') : '#3a1a1a');
+    R(tx - 6, ty + 39, 30, 7, '#0b0f13'); text('RX 5500 XT', tx + 9, ty + 39, 5, '#ff9f43', 'center');
+  } else if (a === 'despacho') {
+    for (let i = 0; i < 3; i++) for (let j = 0; j <= 2 - i; j++) drawBox(st.x - 62 + j * 9 + i * 4, st.y + 14 - i * 7, false);
+    if (work) { const bx = cx - 18 * st.f; drawBox(bx - 4, st.y - 6, true); const tp = Math.floor(t * 4) % 4; R(bx - 4, st.y - 4, 2 + tp * 2, 1, '#c9bfa8'); }
+  }
+}
+function drawBox(x, y, gold) {
+  R(x, y, 8, 6, gold ? '#e8a838' : '#8a6a3a'); R(x, y, 8, 1, gold ? '#ffd27a' : '#a8845a'); R(x + 3, y, 2, 6, gold ? '#a8731f' : '#5a4220');
+}
+
+// ===================== ESTACIÓN COMPLETA =====================
+function drawStation(a, t) {
+  const st = ST[a], ag = S.agents[a];
+  R(st.x - 40, st.y + 21, 80, 3, '#0b0f13');
+  propsBack(a, t);
+  const p = drawCharacter(a, t);
+  drawDesk(st.x, st.y, 72);
+  const m = drawMonitor(a);
+  (SCREENS[a] || (() => {}))(m, ag, t);
+  screenOverlay(m, ag, t);
+  propsFront(a, t, p);
+  drawPlate(a, t);
+}
+function drawStatusIcons(a, t) {
+  const st = ST[a], ag = S.agents[a], cx = charX(a), since = t - S.changedAt[a];
+  if (ag.status === 'WAITING_HITL') {
+    const hx = cx + 12 * st.f, by = st.y - 44 + Math.round(Math.sin(t * 5) * 2);
+    if (Math.floor(t * 4) % 4 !== 0) drawMatrix(ICON_EXCL, hx - 5, by, 2, { k: '#1a1410', a: '#e8a838' });
+    ctx.globalAlpha = 0.25 + 0.2 * Math.sin(t * 6); R(st.x - 40, st.y + 20, 80, 4, '#e8a838'); ctx.globalAlpha = 1;
+  } else if (ag.status === 'ERROR') {
+    drawMatrix(ICON_X, cx - 7, st.y - 46 + (Math.floor(t * 3) % 2), 2, { r: '#ff4d4d' });
+  } else if (ag.status === 'DONE') {
+    const m = monRect(a);
+    if (since < 4) { const s = since < 0.3 ? 1 : 2; drawMatrix(ICON_CHECK, m.cx - 3.5 * s, m.y - 8 - 6 * s, s, { c: '#3ef0ff' }); }
+    else drawMatrix(ICON_CHECK, m.cx - 3.5, m.y - 9, 1, { c: '#3ef0ff' });
+  }
+}
+
+// ===================== GLOBOS =====================
+function wrap(str, maxW, maxLines) {
+  const words = String(str).split(/\s+/); const out = []; let cur = '';
+  for (const w of words) {
+    const tst = cur ? cur + ' ' + w : w;
+    if (ctx.measureText(tst).width <= maxW || !cur) cur = tst; else { out.push(cur); cur = w; }
+  }
+  if (cur) out.push(cur);
+  if (out.length > maxLines) { out.length = maxLines; out[maxLines - 1] = out[maxLines - 1].replace(/.{0,2}$/, '…'); }
+  return out;
+}
+function drawBubble(a, t) {
+  const st = ST[a], ag = S.agents[a], cx = charX(a);
+  const hasP = typeof ag.progress === 'number';
+  let txt = ag.message || ag.status;
+  if (hasP) txt += '  ' + Math.round(Math.max(0, Math.min(1, ag.progress)) * 100) + '%';
+  ctx.font = 'bold 7px ' + FONT;
+  const lines = wrap(txt, 112, 3);
+  const w = Math.ceil(Math.max(...lines.map(l => ctx.measureText(l).width))) + 10;
+  const h = lines.length * 8 + 5 + (hasP ? 5 : 0);
+  const lift = ((ag.status === 'WAITING_HITL' || ag.status === 'ERROR') ? 14 : 0) + (a === 'forja_3d' ? 16 : 0);
+  const bx = Math.round(Math.max(2, Math.min(LW - w - 2, cx - w / 2)));
+  const by = Math.round(Math.max(2, st.y - 36 - h - lift));
+  const col = STATUS_COLOR[ag.status] || '#e9e1cf';
+  R(bx + 1, by, w - 2, h, '#1a1410'); R(bx, by + 1, w, h - 2, '#1a1410');
+  R(bx + 1, by + 1, w - 2, h - 2, '#f3e9d2'); R(bx + 1, by + 1, 2, h - 2, col);
+  const tx = Math.round(Math.max(bx + 3, Math.min(bx + w - 7, cx - 2)));
+  R(tx, by + h - 1, 4, 2, '#f3e9d2'); R(tx + 1, by + h + 1, 2, 2, '#f3e9d2');
+  P(tx - 1, by + h, '#1a1410'); P(tx + 4, by + h, '#1a1410'); P(tx, by + h + 2, '#1a1410'); P(tx + 3, by + h + 2, '#1a1410'); P(tx + 1, by + h + 3, '#1a1410'); P(tx + 2, by + h + 3, '#1a1410');
+  lines.forEach((l, i) => text(l, bx + 5, by + 3 + i * 8, 7, '#1a1410'));
+  if (hasP) {
+    const p = Math.max(0, Math.min(1, ag.progress));
+    R(bx + 5, by + h - 5, w - 10, 3, '#c9bfa8'); R(bx + 5, by + h - 5, Math.round((w - 10) * p), 3, ag.status === 'WORKING' ? '#2ecc71' : col);
+  }
+}
+// Un único globo: el agente activo (último evento recibido). HITL/ERROR de otros agentes se
+// señalan con sus íconos (! / X) sin globo para evitar superposiciones.
+function bubbleAgents(t) {
+  let a = S.lastAgent;
+  if (!a || !S.agents[a]) {
+    a = AGENTS.slice().sort((x, y) => String(S.agents[y].ts_utc || '').localeCompare(String(S.agents[x].ts_utc || '')))[0];
+  }
+  const s = S.agents[a] && S.agents[a].status;
+  const ok = s === 'WORKING' || s === 'WAITING_HITL' || s === 'ERROR' || (s === 'DONE' && t - S.changedAt[a] < 2.5);
+  return ok ? [a] : [];
+}
+
+// ===================== PARTÍCULAS / PAQUETES / PAPEL =====================
+function spawn(x, y, vx, vy, life, color, size = 1, grav = 0) { if (parts.length < 700) parts.push({ x, y, vx, vy, life, max: life, color, size, grav }); }
+function burst(a, color, n) {
+  const m = monRect(a);
+  for (let i = 0; i < n; i++) { const an = Math.random() * Math.PI * 2, sp = 15 + Math.random() * 30; spawn(m.cx, m.y + 4, Math.cos(an) * sp, Math.sin(an) * sp - 10, 0.7 + Math.random() * 0.5, color, 1 + (Math.random() < 0.3 ? 1 : 0), 30); }
+}
+function emitters(t, dt) {
+  for (const a of AGENTS) {
+    const ag = S.agents[a], st = ST[a], m = monRect(a);
+    const chance = r => Math.random() < r * dt;
+    if (ag.status === 'WORKING' && chance(6)) spawn(m.x + Math.random() * m.w, m.y + Math.random() * 4, (Math.random() - 0.5) * 8, -10 - Math.random() * 10, 0.6, Math.random() < 0.5 ? '#ffe066' : '#7dffb0');
+    if (a === 'forja_3d' && ag.status === 'WORKING') {
+      for (let i = 0; i < 2; i++) if (chance(14)) spawn(st.x + 52 + Math.random() * 14, st.y - 17, (Math.random() - 0.5) * 10, -18 - Math.random() * 20, 0.8 + Math.random() * 0.6, ['#ff6a00', '#ffb000', '#ff3b1f', '#ffd27a'][Math.floor(Math.random() * 4)], Math.random() < 0.4 ? 2 : 1);
+    }
+    if (ag.status === 'ERROR' && chance(9)) spawn(st.x - 10 + Math.random() * 20, st.y - 2, (Math.random() - 0.5) * 6, -10 - Math.random() * 8, 1.6, Math.random() < 0.5 ? '#5a5f66' : '#3d4248', 2 + Math.floor(Math.random() * 2), -2);
+    if (ag.status === 'DONE' && t - S.changedAt[a] < 4 && chance(5)) spawn(m.x + Math.random() * m.w, m.y - 4 - Math.random() * 6, 0, -6, 0.5, '#3ef0ff');
+  }
+}
+function updateParts(dt) {
+  for (const p of parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += p.grav * dt; p.life -= dt; }
+  parts = parts.filter(p => p.life > 0);
+}
+function drawParts() {
+  for (const p of parts) { ctx.globalAlpha = Math.max(0, Math.min(1, p.life / p.max)); R(p.x, p.y, p.size, p.size, p.color); }
+  ctx.globalAlpha = 1;
+}
+function updatePackets(t, dt) {
+  for (const k of packets) {
+    if (t < k.start) continue;
+    k.s = Math.min(k.to, k.s + 120 * dt);
+    if (k.s >= k.to && !k.done) {
+      k.done = true;
+      if (k.kind === 'pkg') { const [x, y] = beltPoint(k.to); for (let i = 0; i < 8; i++) spawn(x, y - 3, (Math.random() - 0.5) * 30, -10 - Math.random() * 15, 0.5, '#e8a838', 1, 40); }
+    }
+  }
+  packets = packets.filter(k => !k.done);
+}
+function drawPackets(t) {
+  for (const k of packets) {
+    if (t < k.start) continue;
+    const [x, y] = beltPoint(k.s);
+    if (k.kind === 'mp4') { drawBox(x - 4, y - 7, true); P(x - 2, y - 5, '#1a1206'); P(x + 2, y - 5, '#1a1206'); }
+    else drawBox(x - 4, y - 7, false);
+  }
+}
+function drawPapers(t) {
+  const e = ST.escritor, c = ST.critico;
+  const x0 = charX('escritor') + 8, x1 = charX('critico') - 8, y0 = e.y - 10;
+  for (const p of papers) {
+    const u = (t - p.t0) / p.dur; if (u < 0 || u > 1) continue;
+    const x = x0 + (x1 - x0) * u, y = y0 - Math.sin(u * Math.PI) * 26;
+    const w = Math.floor(t * 10) % 2 ? 6 : 4;
+    R(x - w / 2, y - 4, w, 8, '#1a1410'); R(x - w / 2 + 1, y - 3, w - 2, 6, '#f3e9d2');
+    if (w > 4) { R(x - 1, y - 2, 2, 1, '#8c8577'); R(x - 1, y, 2, 1, '#8c8577'); }
+  }
+  papers = papers.filter(p => t - p.t0 <= p.dur);
+}
+function drawSelection(t) {
+  const draw = (a, col) => {
+    const r = hitRect(a), L = 6;
+    for (const [x, y, dx, dy] of [[r.x, r.y, 1, 1], [r.x + r.w, r.y, -1, 1], [r.x, r.y + r.h, 1, -1], [r.x + r.w, r.y + r.h, -1, -1]]) {
+      R(Math.min(x, x + dx * L), y, L, 1, col); R(x, Math.min(y, y + dy * L), 1, L, col);
+    }
+  };
+  if (S.hover && S.hover !== S.selected) draw(S.hover, '#5a4a20');
+  if (S.selected && Math.floor(t * 3) % 3 !== 0) draw(S.selected, '#e8a838');
+}
+
+// ===================== BUCLE =====================
+let lastT = nowS();
+function frame() {
+  const t = nowS(), dt = Math.min(0.05, t - lastT); lastT = t;
+  radar.ang = (radar.ang + dt * (S.agents.vigia.status === 'WORKING' ? 3.2 : 0.9)) % (Math.PI * 2);
+  beltOffset += dt * (anyWorking() ? 26 : 9);
+  emitters(t, dt); updateParts(dt); updatePackets(t, dt);
+
+  ctx.setTransform(SCALE, 0, 0, SCALE, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+  drawRoom(t);
+  drawBelt(t);
+  drawPackets(t);
+  for (const a of AGENTS) drawStation(a, t);
+  drawPapers(t);
+  drawParts();
+  for (const a of AGENTS) drawStatusIcons(a, t);
+  drawSelection(t);
+  for (const a of bubbleAgents(t)) drawBubble(a, t);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// ===================== INTERACCIÓN CANVAS =====================
+function canvasPoint(e) {
+  const r = canvas.getBoundingClientRect();
+  return [(e.clientX - r.left - canvas.clientLeft) * LW / canvas.clientWidth, (e.clientY - r.top - canvas.clientTop) * LH / canvas.clientHeight];
+}
+function hitTest(x, y) {
+  for (const a of AGENTS) { const r = hitRect(a); if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) return a; }
+  return null;
+}
+canvas.addEventListener('mousemove', e => { const [x, y] = canvasPoint(e); S.hover = hitTest(x, y); canvas.style.cursor = S.hover ? 'pointer' : 'default'; });
+canvas.addEventListener('mouseleave', () => { S.hover = null; });
+canvas.addEventListener('click', e => { const [x, y] = canvasPoint(e); const a = hitTest(x, y); select(a); });
+
+// ===================== PANEL LATERAL =====================
+const $ = id => document.getElementById(id);
+const logEl = $('log'), filterSel = $('filterSel'), pipelineEl = $('pipeline');
+AGENTS.forEach(a => {
+  const o = document.createElement('option'); o.value = a; o.textContent = NAMES[a]; filterSel.appendChild(o);
+  const d = document.createElement('div'); d.id = 'pl_' + a; d.title = NAMES[a]; pipelineEl.appendChild(d);
+});
+filterSel.addEventListener('change', () => { S.filter = filterSel.value; applyFilter(); });
+$('btnClear').addEventListener('click', () => { logEl.innerHTML = ''; });
+
+function fmtTs(ts) {
+  if (!ts) return '--:--:--';
+  const d = new Date(ts); if (isNaN(d)) return String(ts).slice(11, 19) || '--:--:--';
+  return d.toLocaleTimeString('es', { hour12: false });
+}
+function el(tag, cls, txt, color) { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; if (color) e.style.color = color; return e; }
+function logEvent(ev) {
+  const a = ev.agent, row = el('div', 'ev');
+  row.dataset.agent = a || '';
+  row.appendChild(el('span', 'ts', fmtTs(ev.ts_utc)));
+  row.appendChild(el('span', 'ag', NAMES[a] || String(a), AGENT_TAG[a] || '#e9e1cf'));
+  row.appendChild(el('span', 'st', STATUS_SHORT[ev.status] || String(ev.status), STATUS_COLOR[ev.status] || '#e9e1cf'));
+  if (ev.stage) row.appendChild(el('span', 'stg', String(ev.stage)));
+  let msg = ev.message || '';
+  if (typeof ev.progress === 'number') msg += ' (' + Math.round(ev.progress * 100) + '%)';
+  row.appendChild(el('span', 'msg', msg));
+  row.addEventListener('click', () => { if (S.agents[a]) select(a); });
+  appendRow(row);
+}
+function logSys(msg) {
+  const row = el('div', 'ev sys'); row.dataset.agent = '__sys';
+  row.appendChild(el('span', 'ts', new Date().toLocaleTimeString('es', { hour12: false })));
+  row.appendChild(el('span', 'ag', 'SISTEMA', '#e8a838'));
+  row.appendChild(el('span', 'msg', msg));
+  appendRow(row);
+}
+function appendRow(row) {
+  if (S.filter !== 'all' && row.dataset.agent !== S.filter && row.dataset.agent !== '__sys') row.classList.add('hidden');
+  logEl.appendChild(row);
+  while (logEl.children.length > 400) logEl.removeChild(logEl.firstChild);
+  if ($('autoScroll').checked) logEl.scrollTop = logEl.scrollHeight;
+}
+function applyFilter() {
+  for (const row of logEl.children) row.classList.toggle('hidden', S.filter !== 'all' && row.dataset.agent !== S.filter && row.dataset.agent !== '__sys');
+  if ($('autoScroll').checked) logEl.scrollTop = logEl.scrollHeight;
+}
+
+function select(a) { S.selected = a; renderSelection(); }
+function renderSelection() {
+  const body = $('selBody'), a = S.selected;
+  body.innerHTML = '';
+  if (!a) { body.className = 'muted'; body.textContent = 'Haz click en una estación del plano.'; return; }
+  body.className = '';
+  const ag = S.agents[a], st = ST[a];
+  const head = el('div', 'row');
+  head.appendChild(el('b', null, NAMES[a] + ' — ' + st.blocks, AGENT_TAG[a]));
+  const chip = el('span', 'chip', ag.status); chip.style.background = STATUS_COLOR[ag.status] || '#a89f91'; head.appendChild(chip);
+  body.appendChild(head);
+  const kv = (k, v) => { const r = el('div', 'row'); r.appendChild(el('span', 'k', k)); r.appendChild(el('span', 'v', v == null || v === '' ? '—' : String(v))); body.appendChild(r); };
+  kv('agent', a); kv('stage', ag.stage); kv('message', ag.message);
+  kv('progress', typeof ag.progress === 'number' ? Math.round(ag.progress * 100) + '%' : null);
+  kv('run_id', ag.run_id); kv('ts_utc', ag.ts_utc);
+  body.appendChild(el('div', 'k', 'meta'));
+  body.appendChild(el('pre', null, JSON.stringify(ag.meta || {}, null, 2)));
+}
+function globalProgress() {
+  let sum = 0;
+  for (const a of AGENTS) {
+    const ag = S.agents[a];
+    if (ag.status === 'DONE') sum += 1;
+    else if (ag.status === 'WORKING' || ag.status === 'WAITING_HITL') sum += typeof ag.progress === 'number' ? Math.max(0, Math.min(1, ag.progress)) * 0.9 : 0.5;
+  }
+  return sum / AGENTS.length;
+}
+function renderRun() {
+  $('runId').textContent = S.runId || '—';
+  const g = globalProgress(), pct = Math.round(g * 100);
+  $('runBar').style.width = pct + '%'; $('runPct').textContent = pct + '%';
+  $('runDone').textContent = AGENTS.filter(a => S.agents[a].status === 'DONE').length + '/' + AGENTS.length + ' DONE';
+  $('runEvents').textContent = S.totalEvents;
+  const b = $('simBadge'); b.textContent = S.simRunning ? 'SIM: corriendo' : 'SIM: inactiva'; b.classList.toggle('on', S.simRunning);
+  $('btnSim').disabled = S.simRunning;
+  for (const a of AGENTS) { const d = $('pl_' + a), s = S.agents[a].status; d.style.background = STATUS_COLOR[s]; d.style.opacity = s === 'IDLE' ? 0.35 : 1; d.title = NAMES[a] + ': ' + s; }
+}
+
+// ===================== APLICACIÓN DE ESTADO / EVENTOS =====================
+function normAgent(a, src) {
+  const meta = src && src.meta && typeof src.meta === 'object' && !Array.isArray(src.meta) ? src.meta : {};
+  return { agent: a, status: STATUSES.includes(src && src.status) ? src.status : 'IDLE', stage: src && src.stage != null ? src.stage : null,
+    message: (src && src.message) || '', progress: src && typeof src.progress === 'number' ? src.progress : null,
+    run_id: src && src.run_id != null ? src.run_id : null, ts_utc: src && src.ts_utc != null ? src.ts_utc : null, meta };
+}
+function applyState(state) {
+  if (!state || typeof state !== 'object') return;
+  const agents = state.agents || {};
+  for (const a of AGENTS) {
+    const prev = S.agents[a].status; S.agents[a] = normAgent(a, agents[a]);
+    if (prev !== S.agents[a].status) S.changedAt[a] = -99;
+  }
+  S.runId = state.active_run_id || null;
+  S.lastAgent = null;
+  if (typeof state.total_events === 'number') S.totalEvents = state.total_events;
+  S.simRunning = !!state.simulation_running;
+  renderRun(); renderSelection();
+}
+function applyEvent(ev, animate) {
+  if (!ev || typeof ev !== 'object') return;
+  const a = ev.agent;
+  // Nueva corrida: las estaciones que quedaron con estado de otra corrida vuelven a IDLE (solo vista).
+  if (animate && ev.run_id && String(ev.run_id) !== String(S.runId || '')) {
+    for (const x of AGENTS) if (S.agents[x].run_id !== ev.run_id && S.agents[x].status !== 'IDLE') { S.agents[x] = defaultAgent(x); S.changedAt[x] = -99; }
+  }
+  if (S.agents[a]) {
+    S.lastAgent = a;
+    const prev = S.agents[a].status;
+    S.agents[a] = normAgent(a, ev);
+    const cur = S.agents[a].status;
+    if (prev !== cur) {
+      S.changedAt[a] = animate ? nowS() : -99;
+      if (animate) triggerAnims(a, prev, cur);
+    }
+  }
+  if (ev.run_id) S.runId = String(ev.run_id);
+  if (animate) S.totalEvents += 1;
+  logEvent(ev);
+  if (a === S.selected) renderSelection();
+  renderRun();
+}
+function triggerAnims(a, prev, cur) {
+  const t = nowS();
+  if (cur === 'DONE') {
+    burst(a, '#3ef0ff', 16);
+    const i = AGENTS.indexOf(a);
+    if (a === 'despacho') { for (let k = 0; k < 3; k++) packets.push({ s: portS(a), to: BELT_LEN + 12, kind: 'mp4', start: t + k * 0.5 }); }
+    else if (i >= 0 && i < AGENTS.length - 1) packets.push({ s: portS(a), to: portS(AGENTS[i + 1]), kind: 'pkg', start: t });
+    if (a === 'escritor') papers.push({ t0: t, dur: 1.3 });
+  }
+  if (cur === 'ERROR') burst(a, '#ff4d4d', 12);
+  if (cur === 'WORKING' && a === 'critico' && prev !== 'WORKING' && S.agents.escritor.status === 'DONE' && !papers.length && t - S.changedAt.escritor > 1.3) papers.push({ t0: t, dur: 1.3 });
+}
+
+// ===================== WEBSOCKET =====================
+let ws = null, retry = 0, pingTimer = null;
+function setWs(online) {
+  const ind = $('wsInd'); ind.className = 'ws ' + (online ? 'online' : 'reconnecting');
+  $('wsTxt').textContent = online ? 'ONLINE' : 'RECONNECTING';
+}
+function connect() {
+  try { ws = new WebSocket(WS_URL); } catch (err) { scheduleReconnect(); return; }
+  ws.onopen = () => {
+    retry = 0; setWs(true);
+    clearInterval(pingTimer); pingTimer = setInterval(() => { if (ws && ws.readyState === 1) ws.send('ping'); }, 20000);
+  };
+  ws.onmessage = e => {
+    let msg; try { msg = JSON.parse(e.data); } catch (_) { return; }
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'snapshot') {
+      logEl.innerHTML = ''; packets = []; papers = [];
+      applyState(msg.state);
+      (Array.isArray(msg.events) ? msg.events : []).forEach(ev => logEvent(ev));
+      logSys('snapshot recibido · ' + (msg.state && msg.state.total_events || 0) + ' eventos en el feed');
+    } else if (msg.type === 'event') {
+      applyEvent(msg.event, true);
+    } else if (msg.type === 'reset') {
+      packets = []; papers = []; logEl.innerHTML = '';
+      applyState(msg.state); logSys('feed reiniciado (runs/factory_live.jsonl vacío)');
+    }
+  };
+  ws.onclose = () => { setWs(false); clearInterval(pingTimer); scheduleReconnect(); };
+  ws.onerror = () => { try { ws.close(); } catch (_) {} };
+}
+function scheduleReconnect() {
+  const delay = Math.min(8000, 1000 * Math.pow(2, retry)); retry++;
+  setTimeout(connect, delay);
+}
+setWs(false);
+connect();
+
+// Sincronía ligera de simulation_running / active_run_id (no sobreescribe animaciones).
+async function refreshState() {
+  try {
+    const r = await fetch(ORIGIN + '/api/state', { cache: 'no-store' });
+    if (!r.ok) return;
+    const st = await r.json();
+    S.simRunning = !!st.simulation_running;
+    if (st.active_run_id) S.runId = st.active_run_id;
+    if (typeof st.total_events === 'number') S.totalEvents = st.total_events;
+    renderRun();
+  } catch (_) { /* servidor no disponible: el indicador WS ya lo refleja */ }
+}
+setInterval(refreshState, 4000);
+
+// ===================== BOTONES =====================
+$('btnSim').addEventListener('click', async () => {
+  const speed = $('speedSel').value;
+  $('btnSim').disabled = true;
+  try {
+    const r = await fetch(ORIGIN + '/api/simulate?speed=' + encodeURIComponent(speed), { method: 'POST' });
+    const body = await r.json().catch(() => ({}));
+    if (r.status === 200) { S.simRunning = true; logSys('simulación iniciada (pid ' + body.pid + ', speed ' + body.speed + 'x)'); }
+    else if (r.status === 409) { S.simRunning = true; logSys('ya hay una simulación en ejecución (pid ' + body.pid + ')'); }
+    else logSys('POST /api/simulate → HTTP ' + r.status + ' ' + (body.detail || ''));
+  } catch (err) { logSys('no se pudo contactar al servidor: ' + err.message); }
+  renderRun();
+});
+$('btnReset').addEventListener('click', async () => {
+  try {
+    const r = await fetch(ORIGIN + '/api/reset', { method: 'POST' });
+    if (!r.ok) { logSys('POST /api/reset → HTTP ' + r.status); return; }
+    const body = await r.json();
+    if (!ws || ws.readyState !== 1) { applyState(body.state); logSys('feed reiniciado'); }
+  } catch (err) { logSys('no se pudo contactar al servidor: ' + err.message); }
+});
+
+renderRun();
+})();
+</script>
+</body>
+</html>
